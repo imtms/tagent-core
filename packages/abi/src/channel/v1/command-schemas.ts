@@ -13,6 +13,7 @@ export const TASK_RUN_COMMAND_TYPES = [
   "task_run.submit_user_input",
   "task_run.resolve_approval",
   "task_run.accept_uncertainty",
+  "task_run.retry_supervisor_review",
 ] as const;
 
 export const TaskRunCommandTypeSchema = Type.Union([
@@ -24,6 +25,7 @@ export const TaskRunCommandTypeSchema = Type.Union([
   Type.Literal("task_run.submit_user_input"),
   Type.Literal("task_run.resolve_approval"),
   Type.Literal("task_run.accept_uncertainty"),
+  Type.Literal("task_run.retry_supervisor_review"),
 ]);
 export type TaskRunCommandType = Static<typeof TaskRunCommandTypeSchema>;
 
@@ -102,6 +104,42 @@ export const TaskRunAcceptUncertaintyCommandSchema = Type.Object({
 }, { additionalProperties: false });
 export type TaskRunAcceptUncertaintyCommand = Static<typeof TaskRunAcceptUncertaintyCommandSchema>;
 
+export const SupervisorReviewRevisionSchema = Type.String({
+  minLength: 85,
+  maxLength: 85,
+  pattern: "^supervisor-review-v1:[0-9a-f]{64}$",
+});
+export type SupervisorReviewRevision = Static<typeof SupervisorReviewRevisionSchema>;
+
+export const TaskRunRetrySupervisorReviewCommandSchema = Type.Object({
+  ...TaskRunCommandBase,
+  expectedAttemptId: IdentifierSchema,
+  type: Type.Literal("task_run.retry_supervisor_review"),
+  payload: Type.Object({
+    expectedReviewRevision: SupervisorReviewRevisionSchema,
+    reason: Type.String({ minLength: 1, maxLength: 4_000, pattern: "^[^\\u0000]+$" }),
+  }, { additionalProperties: false }),
+}, { additionalProperties: false });
+export type TaskRunRetrySupervisorReviewCommand = Static<typeof TaskRunRetrySupervisorReviewCommandSchema>;
+
+export const TaskRunRetrySupervisorReviewResultSchema = Type.Object({
+  accepted: Type.Literal(true),
+  taskRunId: IdentifierSchema,
+  attemptId: IdentifierSchema,
+  attemptCreated: Type.Literal(false),
+  reviewOutcome: Type.Union([
+    Type.Literal("completed"),
+    Type.Literal("blocked"),
+    Type.Literal("transport_unavailable"),
+  ]),
+  previousDecisionId: IdentifierSchema,
+  decisionId: IdentifierSchema,
+  completionGatePassed: Type.Boolean(),
+  taskRunStatus: Type.Union([Type.Literal("completed"), Type.Literal("blocked")]),
+  nextReviewRevision: Type.Optional(SupervisorReviewRevisionSchema),
+}, { additionalProperties: false });
+export type TaskRunRetrySupervisorReviewResult = Static<typeof TaskRunRetrySupervisorReviewResultSchema>;
+
 export const TaskRunCommandSchema = Type.Union([
   TaskRunSteerCommandSchema,
   TaskRunFollowUpCommandSchema,
@@ -111,6 +149,7 @@ export const TaskRunCommandSchema = Type.Union([
   TaskRunSubmitUserInputCommandSchema,
   TaskRunResolveApprovalCommandSchema,
   TaskRunAcceptUncertaintyCommandSchema,
+  TaskRunRetrySupervisorReviewCommandSchema,
 ]);
 export type TaskRunCommand = Static<typeof TaskRunCommandSchema>;
 

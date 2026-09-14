@@ -14,6 +14,8 @@ import type {
   TaskRunCommand,
   TaskRunEvent,
   TaskRunInteractionsResponse,
+  TaskRunRetrySupervisorReviewCommand,
+  TaskRunRetrySupervisorReviewResult,
   TranscriptResponse,
 } from "@tagent/abi";
 import { loadCoreAbi, type CoreAbi } from "./abi-loader.js";
@@ -48,6 +50,8 @@ export type {
   TaskRunCommand,
   TaskRunEvent,
   TaskRunInteractionsResponse,
+  TaskRunRetrySupervisorReviewCommand,
+  TaskRunRetrySupervisorReviewResult,
   TranscriptItem,
   TranscriptResponse,
   OperatorReadCapabilities,
@@ -55,6 +59,11 @@ export type {
   OperatorSessionTaskRunListResponse,
   OperatorTaskRunSummary,
 } from "@tagent/abi";
+
+export type TaskRunRetrySupervisorReviewReceipt = Omit<CommandReceipt, "result" | "type"> & {
+  type: "task_run.retry_supervisor_review";
+  result: TaskRunRetrySupervisorReviewResult | null;
+};
 
 export interface TaskRunEventSseOptions extends Omit<CoreSseOptions<TaskRunEvent>, "decode"> {
   after?: number;
@@ -155,6 +164,23 @@ export class CoreClient extends AdminProfilesClient {
       json: body,
       method: "POST",
       requestId: body.commandId,
+    });
+  }
+
+  async retrySupervisorReview(taskRunId: string, input: TaskRunRetrySupervisorReviewCommand): Promise<TaskRunRetrySupervisorReviewReceipt> {
+    const abi = await loadCoreAbi();
+    const path = `/api/v1/task-runs/${encodePathSegment(taskRunId)}/commands`;
+    const body = validateRequest("POST", this.resolve(path), input, (value) =>
+      abi.decodeAbi(abi.TaskRunRetrySupervisorReviewCommandSchema, value));
+    return this.request(path, {
+      decode: (payload) => {
+        const receipt = abi.decodeAbi(abi.CommandResponseSchema, payload).data.receipt;
+        if (receipt.type !== "task_run.retry_supervisor_review") throw new TypeError(`Expected retry_supervisor_review receipt, received ${receipt.type}`);
+        const result = receipt.result === null ? null
+          : abi.decodeAbi(abi.TaskRunRetrySupervisorReviewResultSchema, receipt.result);
+        return { ...receipt, type: receipt.type, result };
+      },
+      idempotent: true, json: body, method: "POST", requestId: body.commandId,
     });
   }
 

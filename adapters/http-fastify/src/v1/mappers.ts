@@ -9,11 +9,13 @@ import type {
   TaskRunArtifact,
   TaskRunCommand,
   TaskRunEvent,
+  SupervisorReviewRecovery as V1SupervisorReviewRecovery,
   TranscriptItem,
 } from "@tagent/abi";
 import { createTaskRunEventId } from "@tagent/abi";
 import type { Session as DomainSession, Submission } from "@tagent/admission/domain";
 import type { SubmissionAuditReceipt } from "@tagent/admission/ports";
+import type { SupervisorReviewRecovery } from "@tagent/governance/domain";
 import type {
   EventConsumerCursor as DomainEventConsumerCursor,
   RunEvent,
@@ -76,7 +78,7 @@ export function mapArtifact(
   };
 }
 
-export function mapTaskRun(run: TaskRunReadView): V1TaskRun {
+export function mapTaskRun(run: TaskRunReadView, reviewRecovery?: SupervisorReviewRecovery): V1TaskRun {
   return {
     id: run.id,
     sessionId: run.sessionId,
@@ -156,6 +158,12 @@ export function mapTaskRun(run: TaskRunReadView): V1TaskRun {
     artifacts: run.artifacts.map(mapArtifact),
     completionGate: run.completionGate,
     supervision: run.supervision,
+    ...(reviewRecovery ? { supervisorReviewRecovery: {
+      eligible: reviewRecovery.eligible,
+      reasonCode: reviewRecovery.reasonCode,
+      failedDecisionId: reviewRecovery.failedDecisionId,
+      reviewRevision: reviewRecovery.reviewRevision,
+    } satisfies V1SupervisorReviewRecovery } : {}),
     pendingInteractions: {
       approvals: run.supervision.approvalRequests.filter((item) => item.status === "pending").map((item) => ({
         id: item.id,

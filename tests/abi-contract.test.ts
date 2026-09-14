@@ -36,6 +36,8 @@ import {
   ProjectionCriticalTaskRunEventSchema,
   PROJECTION_CRITICAL_TASK_RUN_EVENT_TYPES,
   TaskRunParamsSchema,
+  SupervisorReviewRecoverySchema,
+  TaskRunRetrySupervisorReviewResultSchema,
   WorkerCallbackSchema,
   canonicalizeSubmissionRequest,
   commandResponseFixture,
@@ -47,7 +49,9 @@ import {
   normalizeSubmissionRequest,
   projectionCriticalTaskRunEventFixtures,
   submissionIdempotencyFixtures,
+  supervisorReviewRecoveryFixture,
   taskRunCommandFixtures,
+  taskRunRetrySupervisorReviewResultFixture,
   taskRunEventFixture,
   unknownTaskRunEventFixture,
   operatorReadCapabilitiesFixture,
@@ -330,7 +334,23 @@ describe("channel v1 commands and event consumption", () => {
       expectedAttemptId: null,
       payload: { content: "wrong payload" },
     })).toThrow();
+    expect(() => decodeAbi(TaskRunCommandSchema, {
+      commandId: "bad-review-retry",
+      type: "task_run.retry_supervisor_review",
+      expectedAttemptId: null,
+      payload: { expectedReviewRevision: `supervisor-review-v1:${"a".repeat(64)}`, reason: "retry" },
+    })).toThrow();
+    expect(() => decodeAbi(TaskRunCommandSchema, {
+      commandId: "bad-review-revision",
+      type: "task_run.retry_supervisor_review",
+      expectedAttemptId: "attempt-1",
+      payload: { expectedReviewRevision: "stale", reason: "retry" },
+    })).toThrow();
     expect(decodeAbi(CommandResponseSchema, commandResponseFixture)).toEqual(commandResponseFixture);
+    expect(decodeAbi(SupervisorReviewRecoverySchema, supervisorReviewRecoveryFixture))
+      .toEqual(supervisorReviewRecoveryFixture);
+    expect(decodeAbi(TaskRunRetrySupervisorReviewResultSchema, taskRunRetrySupervisorReviewResultFixture))
+      .toEqual(taskRunRetrySupervisorReviewResultFixture);
     expect(decodeAbi(CoreCapabilitiesResponseSchema, coreCapabilitiesFixture)).toEqual(coreCapabilitiesFixture);
   });
 
@@ -388,6 +408,8 @@ describe("ABI envelopes and surface separation", () => {
 
   it("keeps channel, admin, and trusted internal exports separate", () => {
     expect(ChannelV1).toHaveProperty("TaskRunSchema");
+    expect(ChannelV1).toHaveProperty("SupervisorReviewRecoverySchema");
+    expect(ChannelV1).toHaveProperty("TaskRunRetrySupervisorReviewResultSchema");
     expect(ChannelV1).toHaveProperty("SubmissionReceiptSchema");
     expect(ChannelV1).not.toHaveProperty("MemoryScopeSchema");
     expect(ChannelV1).not.toHaveProperty("WorkerCallbackSchema");

@@ -17,12 +17,14 @@ import {
   SuccessEnvelopeSchema,
   TaskRunEventSchema,
   TaskRunSchema,
+  TaskRunRetrySupervisorReviewResultSchema,
   TaskRunInteractionsResponseSchema,
   TranscriptResponseSchema,
 } from "@tagent/abi";
 import { ConsoleDecode } from "@tagent/core-client";
 import { createApp, type ServiceCredential } from "@tagent/http-fastify";
 import { createCoreApplication } from "@tagent/core-service/application";
+import { passingTestAudit, type SupervisorReviewer } from "@tagent/core-service/composition";
 import { Store } from "@tagent/persistence-sqlite/store";
 import { corePersistence, httpTestResources, transitionTaskRun } from "./support/test-persistence.js";
 import { blockCandidateForUncertainty } from "./support/blocked-candidate.js";
@@ -55,15 +57,17 @@ async function fixture(
   serviceCredentials: Parameters<typeof createApp>[0]["serviceCredentials"] = [],
   controlInboxCapacity = 32,
   overrides: Partial<Parameters<typeof createApp>[0]> = {},
+  coreOverrides: Partial<Parameters<typeof createCoreApplication>[0]> = {},
 ) {
   const workspace = await mkdtemp(path.join(tmpdir(), "tagent-v1-api-"));
   temporaryDirectories.push(workspace);
   const store = new Store(":memory:");
   const service = createCoreApplication({
+    ...coreOverrides,
     persistence: corePersistence(store),
     workspace: workspace,
-    runtimeFactory: () => new WaitingRuntime(),
-    runtimeDefaults: { controlInboxCapacity }
+    runtimeFactory: coreOverrides.runtimeFactory ?? (() => new WaitingRuntime()),
+    runtimeDefaults: { controlInboxCapacity, ...coreOverrides.runtimeDefaults },
   });
   const app = createApp({
     ...httpTestResources(store),
@@ -130,8 +134,9 @@ describe("v1 API contracts", () => {
     expect(decodeAbi(SessionSchema, decodeAbi(SuccessEnvelopeSchema, read.json()).data)).toEqual(session);
     const capabilities = decodeAbi(CoreCapabilitiesResponseSchema, (await app.inject({ method: "GET", url: "/api/v1/capabilities" })).json()).data;
     expect(capabilities).toMatchObject({
-      releaseVersion: "0.8.32",
+      releaseVersion: "0.8.33",
       persistenceSchemaVersion: 3,
+      commandTypes: expect.arrayContaining(["task_run.retry_supervisor_review"]),
       interactions: { approvalResolution: true, userInputSubmission: true },
       operator: { roadmapGenerationIdempotent: true },
       approval: { ready: true },
@@ -787,6 +792,140 @@ describe("v1 API contracts", () => {
     });
     expect(rejected.statusCode).toBe(409);
     expect(store.listAcceptedUncertainties(contradicted.run.id)).toHaveLength(0);
+  });
+
+  it("publishes review recovery and idempotently retries only the preserved Supervisor review", async () => {
+    let reviewCalls = 0;
+    let runtimeCalls = 0;
+    const reviewSettled: SupervisorReviewer["reviewSettled"] = async () => {
+      reviewCalls += 1;
+      return passingTestAudit();
+    };
+    const { app, store } = await fixture([], 32, {}, {
+      runtimeFactory: () => { runtimeCalls += 1; return new WaitingRuntime(); },
+      runtimeDefaults: { supervisorReviewer: {
+        evaluator: "llm", model: "recovered-reviewer",
+        reviewSettled, reviewRelaxed: reviewSettled,
+        async reviewAttemptFailure() { throw new Error("unused"); },
+      } },
+    });
+    const blocked = blockCandidateForUncertainty(store, {
+      requestId: "api-supervisor-review-retry",
+      decision: {
+        reasonCode: "supervisor_transport_unavailable",
+        rationale: "The independent reviewer transport was unavailable.",
+        evaluator: "system",
+        evaluatorModel: "deterministic-transport-recovery-v1",
+        epistemicStatus: "degraded",
+      },
+    });
+    const read = decodeAbi(TaskRunSchema, decodeAbi(SuccessEnvelopeSchema, (await app.inject({
+      method: "GET", url: `/api/v1/task-runs/${blocked.run.id}`,
+    })).json()).data);
+    expect(read.supervisorReviewRecovery).toMatchObject({
+      eligible: true,
+      reasonCode: "supervisor_transport_unavailable",
+      failedDecisionId: blocked.decision.id,
+      reviewRevision: expect.stringMatching(/^supervisor-review-v1:[0-9a-f]{64}$/),
+    });
+    const attemptId = blocked.attempt.id;
+    const stale = await app.inject({
+      method: "POST", url: `/api/v1/task-runs/${blocked.run.id}/commands`,
+      payload: {
+        commandId: "review-retry-stale", expectedAttemptId: attemptId,
+        type: "task_run.retry_supervisor_review",
+        payload: { expectedReviewRevision: `supervisor-review-v1:${"b".repeat(64)}`, reason: "Retry stale snapshot." },
+      },
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(decodeAbi(ErrorEnvelopeSchema, stale.json()).error).toMatchObject({
+      code: "task_run.supervisor_review_revision_mismatch", retryable: false,
+    });
+    expect(reviewCalls).toBe(0);
+
+    const command = {
+      commandId: "review-retry-success", expectedAttemptId: attemptId,
+      type: "task_run.retry_supervisor_review" as const,
+      payload: {
+        expectedReviewRevision: read.supervisorReviewRecovery!.reviewRevision!,
+        reason: "The independent reviewer is available again.",
+      },
+    };
+    const first = await app.inject({
+      method: "POST", url: `/api/v1/task-runs/${blocked.run.id}/commands`, payload: command,
+    });
+    expect(first.statusCode).toBe(200);
+    const receipt = decodeAbi(CommandResponseSchema, first.json()).data.receipt;
+    expect(receipt).toMatchObject({ state: "succeeded", replayed: false });
+    expect(decodeAbi(TaskRunRetrySupervisorReviewResultSchema, receipt.result)).toMatchObject({
+      accepted: true, taskRunId: blocked.run.id, attemptId, attemptCreated: false,
+      reviewOutcome: "completed", previousDecisionId: blocked.decision.id,
+      completionGatePassed: true, taskRunStatus: "completed",
+    });
+    const replay = await app.inject({
+      method: "POST", url: `/api/v1/task-runs/${blocked.run.id}/commands`, payload: command,
+    });
+    expect(decodeAbi(CommandResponseSchema, replay.json()).data.receipt).toEqual({ ...receipt, replayed: true });
+    expect(reviewCalls).toBe(1);
+    expect(runtimeCalls).toBe(0);
+    expect(store.getRun(blocked.run.id)).toMatchObject({ status: "completed", attempt: 1 });
+    expect(corePersistence(store).attempts.getCandidateForAttempt(blocked.candidate.attemptId))
+      .toMatchObject({ id: blocked.candidate.id, status: "accepted" });
+  });
+
+  it("allows only one started command to occupy a Supervisor review revision", async () => {
+    let releaseReview!: () => void;
+    let markReviewStarted!: () => void;
+    let reviewCalls = 0;
+    const reviewStarted = new Promise<void>((resolve) => { markReviewStarted = resolve; });
+    const reviewSettled: SupervisorReviewer["reviewSettled"] = async () => {
+      reviewCalls += 1;
+      markReviewStarted();
+      await new Promise<void>((resolve) => { releaseReview = resolve; });
+      return passingTestAudit();
+    };
+    const { app, service, store } = await fixture([], 32, {}, {
+      runtimeDefaults: { supervisorReviewer: {
+        evaluator: "llm", model: "latched-reviewer",
+        reviewSettled, reviewRelaxed: reviewSettled,
+        async reviewAttemptFailure() { throw new Error("unused"); },
+      } },
+    });
+    const blocked = blockCandidateForUncertainty(store, {
+      requestId: "api-supervisor-review-concurrency",
+      decision: {
+        reasonCode: "supervisor_transport_unavailable",
+        evaluator: "system",
+        evaluatorModel: "deterministic-transport-recovery-v1",
+        epistemicStatus: "degraded",
+      },
+    });
+    const recovery = service.getSupervisorReviewRecovery(blocked.run.id);
+    const command = (commandId: string) => ({
+      commandId, expectedAttemptId: blocked.attempt.id,
+      type: "task_run.retry_supervisor_review" as const,
+      payload: { expectedReviewRevision: recovery.reviewRevision!, reason: "Retry the preserved review." },
+    });
+    const firstPending = app.inject({
+      method: "POST", url: `/api/v1/task-runs/${blocked.run.id}/commands`, payload: command("review-owner"),
+    });
+    await reviewStarted;
+    const competing = await app.inject({
+      method: "POST", url: `/api/v1/task-runs/${blocked.run.id}/commands`, payload: command("review-competitor"),
+    });
+    expect(competing.statusCode).toBe(409);
+    expect(decodeAbi(ErrorEnvelopeSchema, competing.json()).error).toMatchObject({
+      code: "task_run.supervisor_review_in_progress", retryable: false,
+    });
+    expect(store.getTaskRunCommand("local-admin", blocked.run.id, "review-competitor"))
+      .toMatchObject({ state: "failed" });
+    expect(reviewCalls).toBe(1);
+
+    releaseReview();
+    expect((await firstPending).statusCode).toBe(200);
+    expect(store.getTaskRunCommand("local-admin", blocked.run.id, "review-owner"))
+      .toMatchObject({ state: "succeeded" });
+    expect(reviewCalls).toBe(1);
   });
 
   it("returns a pending bound approval instead of rejecting manual external-action resume", async () => {

@@ -77,6 +77,20 @@ export interface AttemptRepository {
     reason: string;
     timestamp?: number;
   }): { attempt: Attempt; event: RunEvent };
+  settleRetriedSupervisorReview(input: {
+    attemptId: string;
+    expectedVersion: number;
+    candidateResultId: string;
+    candidateResponseHash: string;
+    previousSupervisorDecisionId: string;
+    supervisorDecisionId: string;
+    gateEvaluationIds: string[];
+    status: "completed" | "blocked";
+    reason: string;
+    actorId: string;
+    commandReason: string;
+    timestamp?: number;
+  }): { attempt: Attempt; event: RunEvent };
   recoverInterruptedAttempt(input: {
     attemptId: string;
     expectedVersion: number;

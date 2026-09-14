@@ -27,6 +27,11 @@ export interface SettledReview {
   gates: GateEvaluation[];
 }
 
+export interface SettledReviewOptions {
+  modelOutputTruncated?: boolean;
+  trigger?: "settled" | "manual";
+}
+
 export class TaskRunSupervisor {
   private readonly reviewer: SupervisorReviewer;
   private readonly policy: SupervisorPolicy;
@@ -56,17 +61,25 @@ export class TaskRunSupervisor {
     return this.createDecision(run, event.seq, "checkpoint", "steer", reasonCode, rationale, 1);
   }
 
-  async reviewSettled(run: GovernanceTaskRunView, checkpointSeq: number, response: string, options: { modelOutputTruncated?: boolean } = {}): Promise<SettledReview> {
+  async reviewSettled(run: GovernanceTaskRunView, checkpointSeq: number, response: string, options: SettledReviewOptions = {}): Promise<SettledReview> {
+    const review = await this.evaluateSettled(run, checkpointSeq, response, options);
+    for (const gate of review.gates) this.store.recordGateEvaluation(gate);
+    return { gates: review.gates, decision: this.store.recordSupervisorDecision(review.decision) };
+  }
+
+  /** Evaluates a settled Candidate without persisting authority; callers must commit through a writer fence. */
+  async evaluateSettled(run: GovernanceTaskRunView, checkpointSeq: number, response: string, options: SettledReviewOptions = {}): Promise<SettledReview> {
+    const trigger = options.trigger ?? "settled";
     const pendingControl = this.store.listControlInbox(run.id).filter((item) => item.attempt === run.attempt && ["queued", "delivering"].includes(item.status));
     if (pendingControl.length) {
-      return { gates: [], decision: this.createDecision(run, checkpointSeq, "settled", "wait_for_runtime", "pending_control_delivery", `${pendingControl.length} durable control message(s) are still pending delivery.`, 1, response) };
+      return { gates: [], decision: this.buildDecision(run, checkpointSeq, trigger, "wait_for_runtime", "pending_control_delivery", `${pendingControl.length} durable control message(s) are still pending delivery.`, 1, response) };
     }
     const gateProfile = effectiveGateProfile(run.contract);
     if (gateProfile === "off") {
       return {
         gates: [],
-        decision: this.createDecision(
-          run, checkpointSeq, "settled", "complete_taskrun", "gate_disabled",
+        decision: this.buildDecision(
+          run, checkpointSeq, trigger, "complete_taskrun", "gate_disabled",
           "Completion acceptance was disabled for this TaskRun; the candidate was delivered without a Gate audit.",
           1, response, "system", "gate-disabled-v1",
         ),
@@ -128,8 +141,7 @@ export class TaskRunSupervisor {
       const reviewed = audit.gates[gateType];
       return { id: randomUUID(), runId: run.id, attempt: run.attempt, checkpointSeq, gateType, evaluator, evaluatorModel, summary: reviewed.summary, passed: reviewed.passed, failures: reviewed.failures, criterionCoverage: reviewed.criterionCoverage, inputManifestHash, createdAt };
     });
-    for (const gate of gates) this.store.recordGateEvaluation(gate);
-    return { gates, decision: this.createDecision(run, checkpointSeq, "settled", audit.action, audit.reasonCode, audit.rationale, audit.confidence, response, evaluator, evaluatorModel) };
+    return { gates, decision: this.buildDecision(run, checkpointSeq, trigger, audit.action, audit.reasonCode, audit.rationale, audit.confidence, response, evaluator, evaluatorModel) };
   }
 
   private reviewExactCompletion(
@@ -314,13 +326,22 @@ export class TaskRunSupervisor {
   }
 
   private createDecision(run: GovernanceTaskRunView, checkpointSeq: number, trigger: SupervisorDecision["trigger"], action: SupervisorAction, reasonCode: string, rationale: string, confidence: number, candidateResponse = "", evaluatorOverride?: SupervisorDecision["evaluator"], evaluatorModelOverride?: string) {
-    const reviewed = trigger === "attempt_terminal" || (trigger === "settled" && !["wait_for_runtime"].includes(action));
+    return this.store.recordSupervisorDecision(this.buildDecision(
+      run, checkpointSeq, trigger, action, reasonCode, rationale, confidence,
+      candidateResponse, evaluatorOverride, evaluatorModelOverride,
+    ));
+  }
+
+  private buildDecision(run: GovernanceTaskRunView, checkpointSeq: number, trigger: SupervisorDecision["trigger"], action: SupervisorAction, reasonCode: string, rationale: string, confidence: number, candidateResponse = "", evaluatorOverride?: SupervisorDecision["evaluator"], evaluatorModelOverride?: string): SupervisorDecision {
+    const reviewed = trigger === "attempt_terminal"
+      || (trigger === "settled" && !["wait_for_runtime"].includes(action))
+      || (trigger === "manual" && !["wait_for_runtime"].includes(action) && Boolean(candidateResponse));
     const evaluator = evaluatorOverride ?? (reviewed ? this.reviewer.evaluator : "system");
     const evaluatorModel = evaluatorModelOverride ?? (reviewed ? this.reviewer.model : "");
     const epistemicStatus: NonNullable<SupervisorDecision["epistemicStatus"]> = evaluator === "llm"
       ? "model_assessed"
       : /(?:unavailable|fallback|recovery)/.test(`${reasonCode} ${evaluatorModel}`) ? "degraded" : "deterministic";
     const decision: SupervisorDecision = { id: randomUUID(), runId: run.id, evaluator, evaluatorModel, attempt: run.attempt, checkpointSeq, trigger, action, reasonCode, rationale, confidence, epistemicStatus, instruction: action === "steer" || action === "follow_up" ? rationale : "", candidateResponseHash: createHash("sha256").update(candidateResponse).digest("hex"), status: "proposed", error: "", createdAt: Date.now(), executedAt: null };
-    return this.store.recordSupervisorDecision(decision);
+    return decision;
   }
 }

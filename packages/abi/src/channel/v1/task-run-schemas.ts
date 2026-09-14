@@ -1,6 +1,7 @@
 import { Type, type Static } from "typebox";
 import { IdentifierSchema, IsoDateTimeSchema, JsonObjectSchema } from "../../shared/primitives.js";
 import { RoutingProvenanceSchema } from "../../shared/routing-provenance.js";
+import { SupervisorReviewRevisionSchema } from "./command-schemas.js";
 import { TaskRunPhaseSchema, TaskRunStatusSchema } from "./session-schemas.js";
 
 export const TaskObjectiveSchema = Type.Object({
@@ -225,6 +226,19 @@ export const TaskRunInteractionsResponseSchema = Type.Object({
 }, { additionalProperties: false });
 export type TaskRunInteractionsResponse = Static<typeof TaskRunInteractionsResponseSchema>;
 
+export const SupervisorReviewRecoverySchema = Type.Object({
+  eligible: Type.Boolean(),
+  reasonCode: Type.Union([
+    Type.Literal("supervisor_transport_unavailable"),
+    Type.Literal("task_run_not_blocked"), Type.Literal("supervisor_review_not_transport_failure"),
+    Type.Literal("supervisor_review_state_unavailable"), Type.Literal("task_run_has_active_execution"),
+    Type.Literal("task_run_has_pending_interactions"),
+  ]),
+  failedDecisionId: Type.Union([IdentifierSchema, Type.Null()]),
+  reviewRevision: Type.Union([SupervisorReviewRevisionSchema, Type.Null()]),
+}, { additionalProperties: false });
+export type SupervisorReviewRecovery = Static<typeof SupervisorReviewRecoverySchema>;
+
 export const TaskRunSchema = Type.Object({
   id: IdentifierSchema,
   sessionId: IdentifierSchema,
@@ -274,6 +288,7 @@ export const TaskRunSchema = Type.Object({
     })),
   }),
   supervision: JsonObjectSchema,
+  supervisorReviewRecovery: Type.Optional(SupervisorReviewRecoverySchema),
   pendingInteractions: Type.Object({
     approvals: Type.Array(TaskRunApprovalRequestSchema),
     userInputs: Type.Array(TaskRunUserInputRequestSchema),

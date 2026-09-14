@@ -1,5 +1,9 @@
 import type { ErrorEnvelope } from "../../shared/envelopes.js";
-import type { CommandResponse, TaskRunCommand } from "./command-schemas.js";
+import type {
+  CommandResponse,
+  TaskRunCommand,
+  TaskRunRetrySupervisorReviewResult,
+} from "./command-schemas.js";
 import type { CoreCapabilitiesResponse } from "./capability-schemas.js";
 import { createTaskRunEventId, type ProjectionCriticalTaskRunEvent, type TaskRunEvent } from "./event-schemas.js";
 import { OPERATOR_PROFILE_ENDPOINT_IDS } from "./capability-schemas.js";
@@ -9,6 +13,7 @@ import type {
   SubmissionCreateRequest,
   SubmissionResponse,
 } from "./submission-schemas.js";
+import type { SupervisorReviewRecovery } from "./task-run-schemas.js";
 
 const fixtureTime = "2026-08-04T12:34:56.789Z";
 
@@ -66,6 +71,7 @@ export const taskRunCommandFixtures = [
   { commandId: "command-input", type: "task_run.submit_user_input", expectedAttemptId: "attempt-002", payload: { requestId: "input-001", response: { answer: "yes" } } },
   { commandId: "command-approval", type: "task_run.resolve_approval", expectedAttemptId: "attempt-002", payload: { approvalRequestId: "approval-001", decision: "approved", resolution: "Reviewed" } },
   { commandId: "command-uncertainty", type: "task_run.accept_uncertainty", expectedAttemptId: "attempt-002", payload: { criterionId: "ac-1", rationale: "The external source remains unavailable.", scope: "This TaskRun only." } },
+  { commandId: "command-review-retry", type: "task_run.retry_supervisor_review", expectedAttemptId: "attempt-002", payload: { expectedReviewRevision: `supervisor-review-v1:${"a".repeat(64)}`, reason: "Supervisor provider recovered." } },
 ] as const satisfies readonly TaskRunCommand[];
 
 export const commandResponseFixture = {
@@ -88,9 +94,28 @@ export const commandResponseFixture = {
   requestId: "request-command-001",
 } as const satisfies CommandResponse;
 
+export const supervisorReviewRecoveryFixture = {
+  eligible: true,
+  reasonCode: "supervisor_transport_unavailable",
+  failedDecisionId: "decision-review-failed",
+  reviewRevision: `supervisor-review-v1:${"a".repeat(64)}`,
+} as const satisfies SupervisorReviewRecovery;
+
+export const taskRunRetrySupervisorReviewResultFixture = {
+  accepted: true,
+  taskRunId: "task-run-fixture-001",
+  attemptId: "attempt:task-run-fixture-001:2",
+  attemptCreated: false,
+  reviewOutcome: "completed",
+  previousDecisionId: "decision-review-failed",
+  decisionId: "decision-review-completed",
+  completionGatePassed: true,
+  taskRunStatus: "completed",
+} as const satisfies TaskRunRetrySupervisorReviewResult;
+
 export const coreCapabilitiesFixture = {
   data: {
-    releaseVersion: "0.8.32", apiVersions: ["channel.v1", "operator.console.v1", "operator.read.v1"], eventSpecVersion: "1.0", persistenceSchemaVersion: 3,
+    releaseVersion: "0.8.33", apiVersions: ["channel.v1", "operator.console.v1", "operator.read.v1"], eventSpecVersion: "1.0", persistenceSchemaVersion: 3,
     commandTypes: taskRunCommandFixtures.map((command) => command.type),
     eventTypes: ["task_run.started", "task_run.completed", "diagnostic.internal"],
     interactions: { approvalResolution: true, userInputSubmission: true },

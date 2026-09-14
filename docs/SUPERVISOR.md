@@ -87,10 +87,19 @@ Acceptance criteria are terminal settlement conditions, not per-operation checkp
 | Malformed or schema-invalid review output | no repair call; limited JSON syntax repair or fail closed locally |
 | Retryable failure on the same upstream | no retry |
 | Retryable failure with a separately hosted fallback | at most one fallback call |
+| Operator retry of a preserved transport-blocked Candidate | one new bounded review under the current fallback rule; no Agent/Tool call |
 | Known timeout, rate-limit, authentication or configuration runtime error | 0; classify locally |
 | Opaque terminal runtime error | at most 1 classification call |
 
 If the semantic review transport remains unavailable, Core blocks the TaskRun with preserved candidate/evidence state. It does not rerun completed Agent work merely to retry the reviewer.
+
+### Review-only transport recovery
+
+When the latest executed decision is `supervisor_transport_unavailable`, the Channel TaskRun projection exposes `supervisorReviewRecovery`. An eligible projection carries an opaque `supervisor-review-v1:*` revision bound to the Run/Attempt identity and version, rejected Candidate hash, failed decision, latest Gate manifest, Context Manifest, active accepted uncertainty, pending state, and Run event sequence. Usage counters and timestamps are intentionally excluded, so usage recorded by the review call cannot invalidate its own snapshot.
+
+An authorized operator may return that revision through `task_run.retry_supervisor_review`. Core freezes the current Candidate and evidence projection, releases the writer before the bounded provider call, and commits the verdict only if a second writer-fenced inspection still matches. Success accepts and publishes the existing Candidate on the same Attempt. Another transport failure records a new degraded decision and issues a new revision. A semantic failure records its real Gate evidence but normalizes continuation, waiting, or approval actions to `block_taskrun`; repair remains a separate explicit `resume` decision. Historical decisions, Gates, the original rejection, Operation receipts, and tool calls are never rewritten.
+
+Only one started review-retry receipt may occupy a TaskRun. Exact `commandId` replay returns the same terminal or in-flight receipt without another model call. Startup converts an abandoned `started` receipt to `outcome_unknown` and never automatically repeats the call. Runs blocked before this command was introduced are eligible after upgrade when revision-3 Candidate, Attempt, Gate, decision, and Context state remain sufficient; otherwise the typed recovery projection stays ineligible with a stable reason instead of creating a new Attempt.
 
 Supervisor decisions expose `epistemicStatus=deterministic|model_assessed|degraded`. The older numeric `confidence` remains readable for compatibility but never grants authority or opens a Gate. Deterministic local decisions, model judgments, and transport/fallback recovery are therefore distinguishable without interpreting model-specific confidence scores.
 
@@ -124,6 +133,8 @@ The Web Console surfaces pending TaskRun approvals directly above the chat compo
 An authenticated control-plane caller with `runs:control`, acting for an operator, may accept honest residual uncertainty for one currently `unsupported` or `blocked` TaskRun criterion. The append-only decision records the `ac-*` ID and text, immutable contract hash, actor from the HTTP principal, rationale, scope, up to 100 evidence references of at most 2,000 characters each (NUL is rejected), creation time, and optional expiry. It is not an Agent tool, cannot be model-authored, cannot cover `contradicted` evidence, and is entirely separate from effect approval.
 
 During ordinary settlement, an active decision removes only that criterion's unsupported/blocked failure and annotates coverage with `acceptedUncertaintyId`; all other progress, evidence, contract, approval, and candidate-integrity gates still apply. When the Candidate has already been rejected and the Run blocked, accepting the last remaining uncertainty invokes a Core-only re-adjudication transaction: Core verifies the same Candidate hash and prior executed blocking decision, appends a new deterministic Gate set and Supervisor decision, changes the rejected Candidate and blocked Attempt/Run projections to accepted/completed, and publishes the preserved response without constructing a Runtime or a new Attempt. The earlier rejection event, Gate evaluations, and decision remain immutable audit history. Partial acceptance leaves the Candidate blocked, and a concurrent resume/cancellation/state transition prevents the transaction from committing stale authority.
+
+Accepted uncertainty is not review transport recovery. Callers that require a real independent verdict must use `task_run.retry_supervisor_review`; they must not convert `supervisor_transport_unavailable` into an operator acceptance.
 
 The TaskRun remains in the ordinary `completed` terminal state while its governance view exposes both the accepted ledger and any currently unresolved uncertainty. Expiry is evaluated when settlement or re-adjudication occurs and never retroactively reopens a terminal Run. Expired decisions stay in history and appear unresolved in the current epistemic projection, so a future explicit revalidation workflow may supersede the historical conclusion without rewriting it.
 

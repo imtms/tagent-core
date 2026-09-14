@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { RunEventPublisherPort } from "@tagent/execution/composition";
+import type { Attempt, CandidateResult, TaskRun } from "@tagent/execution/domain";
 import type { AttemptRepository, TaskRunRepository } from "@tagent/execution/ports";
 import type {
   AcceptedUncertainty,
   GateEvaluation,
+  RetriedSupervisorReviewResult,
+  SupervisorReviewRecovery,
   SupervisorDecision,
 } from "@tagent/governance/domain";
 import { effectiveGateProfile, stableJson } from "@tagent/governance/domain";
@@ -17,15 +20,53 @@ type RunGovernancePersistence = {
   mutations: { run<T>(work: () => T): T };
   taskRuns: Pick<TaskRunRepository, "getRun">;
   attempts: Pick<AttemptRepository,
-    "getAttemptForRun" | "getCandidateForAttempt" | "reAdjudicateBlockedCandidate">;
+    "getAttemptForRun" | "getActiveAttempt" | "getCandidateForAttempt"
+    | "reAdjudicateBlockedCandidate" | "settleRetriedSupervisorReview">;
   uncertainties: AcceptedUncertaintyRepository;
-  supervisor: Pick<SupervisorPersistencePort, "recordGateEvaluation" | "recordSupervisorDecision">;
+  supervisor: Pick<SupervisorPersistencePort,
+    "getLatestContextManifest" | "listAcceptedUncertainties" | "listControlInbox"
+    | "recordGateEvaluation" | "recordSupervisorDecision">;
 };
 
 type RunGovernanceDependencies = {
   eventHub: Pick<RunEventPublisherPort, "publish">;
   taskFinalized?: (runId: string) => void;
+  supervisor: {
+    evaluateSettled(
+      run: TaskRun,
+      checkpointSeq: number,
+      response: string,
+      options: { trigger: "manual" },
+    ): Promise<{ decision: SupervisorDecision; gates: GateEvaluation[] }>;
+  };
 };
+
+type EligibleSupervisorReview = {
+  recovery: SupervisorReviewRecovery & { eligible: true; reviewRevision: string; failedDecisionId: string };
+  run: TaskRun;
+  attempt: Attempt;
+  candidate: CandidateResult;
+  previousDecision: SupervisorDecision;
+};
+type SupervisorReviewInspection = EligibleSupervisorReview | { recovery: SupervisorReviewRecovery };
+
+function isEligibleSupervisorReview(value: SupervisorReviewInspection): value is EligibleSupervisorReview {
+  return value.recovery.eligible && "run" in value;
+}
+
+export class SupervisorReviewRetryConflict extends Error {
+  constructor(
+    readonly code:
+      | "task_run.supervisor_review_not_retryable"
+      | "task_run.supervisor_review_revision_mismatch"
+      | "task_run.supervisor_review_stale",
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "SupervisorReviewRetryConflict";
+  }
+}
 
 const gateTypes = ["progress", "evidence", "contract", "completion", "continuation"] as const;
 
@@ -44,6 +85,126 @@ export class CoreRunGovernanceApplication {
     private readonly persistence: RunGovernancePersistence,
     private readonly dependencies: RunGovernanceDependencies,
   ) {}
+
+  getSupervisorReviewRecovery(runId: string): SupervisorReviewRecovery {
+    return this.inspectSupervisorReviewRecovery(runId).recovery;
+  }
+
+  async retrySupervisorReview(input: {
+    runId: string;
+    expectedAttemptId: string;
+    expectedReviewRevision: string;
+    actorId: string;
+    reason: string;
+  }): Promise<RetriedSupervisorReviewResult> {
+    const snapshot = this.persistence.mutations.run(() => {
+      const inspected = this.inspectSupervisorReviewRecovery(input.runId);
+      if (!isEligibleSupervisorReview(inspected)) {
+        throw new SupervisorReviewRetryConflict(
+          "task_run.supervisor_review_not_retryable",
+          "TaskRun has no current transport-failure review to retry",
+          { reasonCode: inspected.recovery.reasonCode },
+        );
+      }
+      if (inspected.attempt.id !== input.expectedAttemptId) {
+        throw new SupervisorReviewRetryConflict(
+          "task_run.supervisor_review_stale",
+          "Supervisor review retry targets a stale Attempt",
+          { expectedAttemptId: input.expectedAttemptId, currentAttemptId: inspected.attempt.id },
+        );
+      }
+      if (inspected.recovery.reviewRevision !== input.expectedReviewRevision) {
+        throw new SupervisorReviewRetryConflict(
+          "task_run.supervisor_review_revision_mismatch",
+          "Supervisor review retry targets a stale review revision",
+          { expectedReviewRevision: input.expectedReviewRevision, currentReviewRevision: inspected.recovery.reviewRevision },
+        );
+      }
+      return inspected;
+    });
+
+    const checkpointSeq = Math.max(
+      snapshot.run.lastEventSeq,
+      snapshot.previousDecision.checkpointSeq,
+      ...snapshot.run.supervision.latestGates.map((gate) => gate.checkpointSeq),
+    ) + 1;
+    const evaluated = await this.dependencies.supervisor.evaluateSettled(
+      snapshot.run,
+      checkpointSeq,
+      snapshot.candidate.response,
+      { trigger: "manual" },
+    );
+    const completionGate = evaluated.gates.find((gate) => gate.gateType === "completion");
+    if (!completionGate || evaluated.gates.length !== gateTypes.length) {
+      throw new Error("Retried Supervisor review returned an incomplete Gate set");
+    }
+    const transportUnavailable = evaluated.decision.reasonCode === "supervisor_transport_unavailable";
+    if (transportUnavailable && completionGate.passed && completionGate.failures.length === 0) {
+      throw new Error("Retried Supervisor review reported transport unavailability with a passing Completion Gate");
+    }
+    const completed = !transportUnavailable && evaluated.decision.action === "complete_taskrun"
+      && completionGate.passed && completionGate.failures.length === 0;
+    const decision: SupervisorDecision = completed
+      ? evaluated.decision
+      : { ...evaluated.decision, action: "block_taskrun", instruction: "" };
+    const reviewOutcome = transportUnavailable
+      ? "transport_unavailable" as const
+      : completed ? "completed" as const : "blocked" as const;
+    const reason = completionGate.failures
+      .map((failure) => `${failure.key}: ${failure.reason}`)
+      .join("; ") || decision.rationale;
+
+    const committed = this.persistence.mutations.run(() => {
+      const current = this.inspectSupervisorReviewRecovery(input.runId);
+      if (!isEligibleSupervisorReview(current)
+        || current.recovery.reviewRevision !== snapshot.recovery.reviewRevision
+        || current.attempt.id !== snapshot.attempt.id) {
+        throw new SupervisorReviewRetryConflict(
+          "task_run.supervisor_review_stale",
+          "TaskRun changed while the Supervisor review was in progress",
+          {
+            expectedReviewRevision: snapshot.recovery.reviewRevision,
+            currentReviewRevision: current.recovery.reviewRevision,
+          },
+        );
+      }
+      for (const gate of evaluated.gates) this.persistence.supervisor.recordGateEvaluation(gate);
+      this.persistence.supervisor.recordSupervisorDecision(decision);
+      const settled = this.persistence.attempts.settleRetriedSupervisorReview({
+        attemptId: current.attempt.id,
+        expectedVersion: current.attempt.version,
+        candidateResultId: current.candidate.id,
+        candidateResponseHash: current.candidate.responseHash,
+        previousSupervisorDecisionId: current.previousDecision.id,
+        supervisorDecisionId: decision.id,
+        gateEvaluationIds: evaluated.gates.map((gate) => gate.id),
+        status: completed ? "completed" : "blocked",
+        reason,
+        actorId: input.actorId,
+        commandReason: input.reason,
+      });
+      const nextRecovery = reviewOutcome === "transport_unavailable"
+        ? this.inspectSupervisorReviewRecovery(input.runId).recovery
+        : undefined;
+      return { settled, nextRecovery };
+    });
+
+    this.dependencies.eventHub.publish(committed.settled.event);
+    if (completed) this.dependencies.taskFinalized?.(input.runId);
+    return {
+      taskRunId: input.runId,
+      attemptId: snapshot.attempt.id,
+      attemptCreated: false,
+      reviewOutcome,
+      previousDecisionId: snapshot.previousDecision.id,
+      decisionId: decision.id,
+      completionGatePassed: completionGate.passed,
+      taskRunStatus: completed ? "completed" : "blocked",
+      ...(committed.nextRecovery?.eligible && committed.nextRecovery.reviewRevision
+        ? { nextReviewRevision: committed.nextRecovery.reviewRevision }
+        : {}),
+    };
+  }
 
   acceptRunUncertainty(input: {
     decisionId: string;
@@ -187,5 +348,109 @@ export class CoreRunGovernanceApplication {
     if (outcome.event) this.dependencies.eventHub.publish(outcome.event);
     if (outcome.runCompleted) this.dependencies.taskFinalized?.(input.runId);
     return { ...outcome.uncertainty, runCompleted: outcome.runCompleted };
+  }
+
+  private inspectSupervisorReviewRecovery(runId: string): SupervisorReviewInspection {
+    const run = this.persistence.taskRuns.getRun(runId);
+    if (!run) return { recovery: {
+      eligible: false, reasonCode: "supervisor_review_state_unavailable",
+      failedDecisionId: null, reviewRevision: null,
+    } };
+    const decision = run.supervision.latestDecision;
+    const failedDecisionId = decision?.reasonCode === "supervisor_transport_unavailable" ? decision.id : null;
+    const unavailable = (reasonCode: Exclude<SupervisorReviewRecovery["reasonCode"], "supervisor_transport_unavailable">) => ({
+      recovery: { eligible: false, reasonCode, failedDecisionId, reviewRevision: null } satisfies SupervisorReviewRecovery,
+    });
+    if (run.status !== "blocked") return unavailable("task_run_not_blocked");
+    const attempt = this.persistence.attempts.getAttemptForRun(run.id, run.attempt);
+    if (!attempt) return unavailable("supervisor_review_state_unavailable");
+    if (attempt.active || this.persistence.attempts.getActiveAttempt(run.id)) {
+      return unavailable("task_run_has_active_execution");
+    }
+    const pendingControl = this.persistence.supervisor.listControlInbox(run.id)
+      .some((item) => item.attempt === run.attempt && ["queued", "delivering"].includes(item.status));
+    const pendingInteraction = Boolean(run.pendingUserInput)
+      || run.supervision.approvalRequests.some((item) => item.status === "pending")
+      || run.continuations.some((item) => ["queued", "running"].includes(item.status));
+    if (pendingControl || pendingInteraction) return unavailable("task_run_has_pending_interactions");
+    if (!decision || decision.attempt !== run.attempt || decision.action !== "block_taskrun"
+      || decision.status !== "executed" || decision.reasonCode !== "supervisor_transport_unavailable") {
+      return unavailable("supervisor_review_not_transport_failure");
+    }
+    const candidate = this.persistence.attempts.getCandidateForAttempt(attempt.id);
+    if (attempt.status !== "blocked" || !candidate || candidate.status !== "rejected"
+      || candidate.attemptVersion !== attempt.version - 1 || !candidate.response.trim()
+      || candidate.responseHash !== decision.candidateResponseHash) {
+      return unavailable("supervisor_review_state_unavailable");
+    }
+    const activeAt = Date.now();
+    const acceptedUncertainties = this.persistence.supervisor.listAcceptedUncertainties(run.id, activeAt)
+      .map((item) => ({
+        id: item.id, criterionId: item.criterionId, contractHash: item.contractHash,
+        rationale: item.rationale, scope: item.scope, evidenceRefs: item.evidenceRefs,
+        expiresAt: item.expiresAt, createdAt: item.createdAt,
+      }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    const contextManifest = this.persistence.supervisor.getLatestContextManifest(run.id);
+    const revisionPayload = {
+      version: "supervisor-review-v1",
+      run: {
+        id: run.id, status: run.status, attempt: run.attempt, lastEventSeq: run.lastEventSeq,
+        contract: run.contract, plan: run.plan, checks: run.checks, completionGate: run.completionGate,
+        artifacts: run.artifacts.map((artifact) => ({
+          id: artifact.id, kind: artifact.kind, uri: artifact.uri,
+          contentHash: createHash("sha256").update(artifact.content).digest("hex"),
+        })),
+      },
+      attempt: {
+        id: attempt.id, ordinal: attempt.ordinal, status: attempt.status, active: attempt.active,
+        version: attempt.version, eventSequence: attempt.eventSequence,
+      },
+      candidate: {
+        id: candidate.id, attemptVersion: candidate.attemptVersion,
+        responseHash: candidate.responseHash, status: candidate.status,
+      },
+      decision: {
+        id: decision.id, attempt: decision.attempt, checkpointSeq: decision.checkpointSeq,
+        trigger: decision.trigger, action: decision.action, reasonCode: decision.reasonCode,
+        evaluator: decision.evaluator, evaluatorModel: decision.evaluatorModel,
+        epistemicStatus: decision.epistemicStatus ?? null,
+        candidateResponseHash: decision.candidateResponseHash, status: decision.status,
+      },
+      gates: run.supervision.latestGates.map((gate) => ({
+        id: gate.id, gateType: gate.gateType, checkpointSeq: gate.checkpointSeq,
+        inputManifestHash: gate.inputManifestHash, passed: gate.passed,
+      })),
+      contextManifest: contextManifest ? {
+        id: contextManifest.id, attempt: contextManifest.attempt,
+        manifestHash: contextManifest.manifestHash ?? null,
+      } : null,
+      progress: run.supervision.progress ? {
+        attempt: run.supervision.progress.attempt,
+        checkpointSeq: run.supervision.progress.checkpointSeq,
+        meaningfulChanges: run.supervision.progress.meaningfulChanges,
+        consecutiveFailures: run.supervision.progress.consecutiveFailures,
+        repeatedOperations: run.supervision.progress.repeatedOperations,
+        lastDecisionId: run.supervision.progress.lastDecisionId,
+      } : null,
+      acceptedUncertainties,
+      pending: {
+        controls: pendingControl,
+        interaction: pendingInteraction,
+      },
+    };
+    const reviewRevision = `supervisor-review-v1:${createHash("sha256").update(stableJson(revisionPayload)).digest("hex")}`;
+    return {
+      recovery: {
+        eligible: true,
+        reasonCode: "supervisor_transport_unavailable",
+        failedDecisionId: decision.id,
+        reviewRevision,
+      },
+      run,
+      attempt,
+      candidate,
+      previousDecision: decision,
+    };
   }
 }

@@ -76,5 +76,15 @@ export async function executeTaskRunCommand(
         runCompleted: (uncertainty as { runCompleted?: boolean }).runCompleted === true,
       };
     }
+    case "task_run.retry_supervisor_review": {
+      const result = await service.retrySupervisorReview({
+        runId: taskRunId,
+        expectedAttemptId: command.expectedAttemptId,
+        expectedReviewRevision: command.payload.expectedReviewRevision,
+        actorId,
+        reason: command.payload.reason,
+      });
+      return { accepted: true, ...result };
+    }
   }
 }

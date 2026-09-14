@@ -92,7 +92,7 @@ describe("maintenance scripts", () => {
 
     const lockfile = {
       packages: {
-        "": { version: "0.8.32" },
+        "": { version: "0.8.33" },
         "node_modules/production-package": { version: "1.2.3" },
         "node_modules/dev-package": { version: "2.0.0", dev: true },
         "node_modules/workspace-link": { resolved: "packages/workspace-link", link: true },

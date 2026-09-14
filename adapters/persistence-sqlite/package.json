@@ -1,6 +1,6 @@
 {
   "name": "@tagent/persistence-sqlite",
-  "version": "0.8.32",
+  "version": "0.8.33",
   "private": true,
   "type": "module",
   "sideEffects": false,
@@ -35,10 +35,10 @@
     "clean": "tsc -b --clean && rm -rf dist"
   },
   "dependencies": {
-    "@tagent/admission": "0.8.32",
-    "@tagent/execution": "0.8.32",
-    "@tagent/governance": "0.8.32",
-    "@tagent/memory": "0.8.32",
+    "@tagent/admission": "0.8.33",
+    "@tagent/execution": "0.8.33",
+    "@tagent/governance": "0.8.33",
+    "@tagent/memory": "0.8.33",
     "better-sqlite3": "12.4.1"
   },
   "devDependencies": {

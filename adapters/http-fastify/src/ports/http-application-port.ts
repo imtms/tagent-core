@@ -1,6 +1,7 @@
 import type { AdmissionCoordinator } from "@tagent/admission";
 import type { ExecutionCoordinator } from "@tagent/execution";
 import type { WorkspaceGoal, WorkspaceGoalDecisionInput, WorkspaceGoalDefinition, WorkspaceGoalOperationReceipt, WorkspaceGoalRevision, WorkspaceGoalRoadmap, WorkspaceGoalSummary } from "@tagent/governance";
+import type { RetriedSupervisorReviewResult, SupervisorReviewRecovery } from "@tagent/governance/domain";
 
 type HttpAdmissionApplicationPort = Pick<AdmissionCoordinator,
   | "enqueueSessionInput"
@@ -30,6 +31,11 @@ type HttpExecutionApplicationPort = Pick<ExecutionCoordinator,
 };
 
 interface HttpRunGovernanceApplicationPort {
+  getSupervisorReviewRecovery(runId: string): SupervisorReviewRecovery;
+  retrySupervisorReview(input: {
+    runId: string; expectedAttemptId: string; expectedReviewRevision: string;
+    actorId: string; reason: string;
+  }): Promise<RetriedSupervisorReviewResult>;
   acceptRunUncertainty(input: {
     decisionId: string; runId: string; criterionId: string; actorId: string;
     rationale: string; scope: string; evidenceRefs?: string[]; expiresAt?: number | null;

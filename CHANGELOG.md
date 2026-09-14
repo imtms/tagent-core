@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+## [0.8.33] - 2026-09-15
+
 ### Reliability and recovery
 
+- Added operator-triggered, review-only recovery for Candidates blocked solely by `supervisor_transport_unavailable`. The opaque revision and final writer fence preserve the original Attempt, Candidate, evidence and tool receipts; success completes in place, another outage stays retryable, and semantic gaps remain blocked without an automatic continuation.
 - Made snapshot edit/patch replacement text literal and preserved existing regular-file permission bits across atomic replacement commits.
 - Drained controls accepted during asynchronous Attempt preparation, terminalized resumed Attempts whose context preparation fails before Runtime launch, joined Host activation during close, and recovered stale instance-lock recovery markers only after repeated owner-death verification.
 - Preserved manual Core Memory during ordinary synchronization, resolved A→B→A fact/preference reactivation conflicts, restored retained Cold pages only for whole-Topic tombstones, and made reindex cleanup, generation activation, job completion, and garbage collection one fenced PostgreSQL transaction.
@@ -11,12 +14,13 @@
 
 ### Gateway and Web Console
 
+- Added `task_run.retry_supervisor_review`, a typed `TaskRun.supervisorReviewRecovery` projection, exact receipt replay/concurrency exclusion, and a dedicated validated Core Client method. Upgrade-era revision-3 Runs are recoverable when their preserved Candidate and Supervisor authority remain intact.
 - Bound Session Inbox item IDs into mutation idempotency, traversed every Session/Inbox/Skill profile cursor, projected queued Inbox items in execution position order, and normalized the Web CSS ownership check across Windows and POSIX paths.
 - Preserved explicitly linked early operation receipts through the final bounded Supervisor projection.
 
 ### Compatibility
 
-- No public HTTP/ABI, SQLite schema, Host protocol, or PostgreSQL Memory schema change is introduced. Maintained Memory documentation now reflects the already-current `tagent-memory/0.8` schema version `2` and its exact version-1 migration path.
+- The additive Channel ABI requires matching release artifacts because the closed command catalog now includes `task_run.retry_supervisor_review`; older strict clients fail closed during capability decoding. HTTP remains `/api/v1`, event spec remains `1.0`, SQLite remains revision `3`, Host protocol is unchanged, and no PostgreSQL Memory schema change is introduced. Maintained Memory documentation now reflects the already-current `tagent-memory/0.8` schema version `2` and its exact version-1 migration path.
 
 ## [0.8.32] - 2026-09-04
 

@@ -170,6 +170,7 @@ export class SqlitePersistence {
       recordCandidateResult: mutate(sqliteAttempts.recordCandidateResult.bind(sqliteAttempts)),
       settleAttempt: mutate(sqliteAttempts.settleAttempt.bind(sqliteAttempts)),
       reAdjudicateBlockedCandidate: mutate(sqliteAttempts.reAdjudicateBlockedCandidate.bind(sqliteAttempts)),
+      settleRetriedSupervisorReview: mutate(sqliteAttempts.settleRetriedSupervisorReview.bind(sqliteAttempts)),
       recoverInterruptedAttempt: mutate(sqliteAttempts.recoverInterruptedAttempt.bind(sqliteAttempts)),
       cancelAttempt: mutate(sqliteAttempts.cancelAttempt.bind(sqliteAttempts)),
     });

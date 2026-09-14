@@ -27,6 +27,34 @@ function continuationAudit(reason = "More work is required."): SupervisorAudit {
   const passed = { passed: true, failures: [], summary: "Passed." };
   return { action: "start_continuation", reasonCode: "auto_fixable_gate_failures", rationale: reason, confidence: 1, gates: { progress: passed, evidence: passed, contract: failed, completion: failed, continuation: passed } };
 }
+function transportUnavailableAudit(criteria: string[] = []): SupervisorAudit {
+  const failure = {
+    kind: "supervisor", key: "semantic_review_unavailable",
+    reason: "Semantic Supervisor transport is unavailable.", disposition: "external_dependency" as const,
+  };
+  const passed = { passed: true, failures: [], summary: "Deterministic prerequisites passed." };
+  const blocked = { passed: false, failures: [failure], summary: failure.reason };
+  return {
+    action: "block_taskrun",
+    reasonCode: "supervisor_transport_unavailable",
+    rationale: "The Candidate is preserved while review transport is unavailable.",
+    confidence: 1,
+    evaluator: "system",
+    evaluatorModel: "deterministic-transport-recovery-v1",
+    gates: {
+      progress: passed,
+      evidence: blocked,
+      contract: {
+        ...blocked,
+        criterionCoverage: criteria.map((criterion) => ({
+          criterion, status: "blocked" as const, evidenceRefs: [], reason: failure.reason,
+        })),
+      },
+      completion: blocked,
+      continuation: blocked,
+    },
+  };
+}
 function reviewer(...audits: SupervisorAudit[]) { return new TestSupervisorReviewer(audits); }
 
 class CheckpointRuntime implements AgentRuntime {
@@ -1642,6 +1670,300 @@ describe("Core application runtime boundary", () => {
     expect(semanticReviews).toBe(0);
     expect(store.listMessages(session.id).some((message) => message.role === "assistant")).toBe(false);
     store.close();
+  });
+
+  it("retries only the preserved Candidate review and completes the same Attempt without launching another Runtime", async () => {
+    const store = new Store(":memory:");
+    const session = store.createSession();
+    let runtimeCalls = 0;
+    let reviewCalls = 0;
+    const reviewSettled: SupervisorReviewer["reviewSettled"] = async ({ run }) => {
+      reviewCalls += 1;
+      return reviewCalls === 1
+        ? transportUnavailableAudit(run.contract?.acceptanceCriteria ?? [])
+        : passingTestAudit();
+    };
+    const service = createCoreApplication({
+      persistence: corePersistence(store), workspace: "/tmp",
+      runtimeFactory: () => {
+        runtimeCalls += 1;
+        return new FakeRuntime([assistantMessage("The preserved Candidate is complete.")]);
+      },
+      runtimeDefaults: { supervisorReviewer: {
+        evaluator: "llm", model: "scripted-reviewer",
+        reviewSettled, reviewRelaxed: reviewSettled,
+        async reviewAttemptFailure() { throw new Error("unused"); },
+      } },
+    });
+
+    const admitted = await service.enqueueSessionInput(
+      session.id, "Return a complete short result", "supervisor-review-retry-runtime", undefined, "relaxed",
+    );
+    await vi.waitFor(() => expect(store.getRun(admitted.run!.id)?.status).toBe("blocked"));
+    const blockedRun = store.getRun(admitted.run!.id)!;
+    const attempt = corePersistence(store).attempts.getAttemptForRun(blockedRun.id, blockedRun.attempt)!;
+    const candidate = corePersistence(store).attempts.getCandidateForAttempt(attempt.id)!;
+    const recovery = service.getSupervisorReviewRecovery(blockedRun.id);
+    expect(recovery).toMatchObject({
+      eligible: true,
+      reasonCode: "supervisor_transport_unavailable",
+      failedDecisionId: blockedRun.supervision.latestDecision?.id,
+      reviewRevision: expect.stringMatching(/^supervisor-review-v1:[0-9a-f]{64}$/),
+    });
+
+    const result = await service.retrySupervisorReview({
+      runId: blockedRun.id,
+      expectedAttemptId: attempt.id,
+      expectedReviewRevision: recovery.reviewRevision!,
+      actorId: "operator:test",
+      reason: "The independent reviewer is available again.",
+    });
+
+    expect(result).toMatchObject({
+      taskRunId: blockedRun.id, attemptId: attempt.id, attemptCreated: false,
+      reviewOutcome: "completed", completionGatePassed: true, taskRunStatus: "completed",
+      previousDecisionId: recovery.failedDecisionId,
+    });
+    expect(store.getRun(blockedRun.id)).toMatchObject({ status: "completed", attempt: blockedRun.attempt });
+    expect(corePersistence(store).attempts.getCandidateForAttempt(attempt.id)).toMatchObject({
+      id: candidate.id, responseHash: candidate.responseHash, status: "accepted",
+    });
+    expect(store.listSupervisorDecisions(blockedRun.id)).toHaveLength(2);
+    expect(new Set(store.listSupervisorDecisions(blockedRun.id).map((item) => item.checkpointSeq)).size).toBe(2);
+    expect(store.listEvents(blockedRun.id).at(-1)).toMatchObject({
+      type: "run.completed",
+      data: {
+        attemptId: attempt.id, candidateResultId: candidate.id,
+        actorId: "operator:test", supervisorReviewRetried: true,
+      },
+    });
+    expect(store.listMessages(session.id).filter((message) => message.role === "assistant")).toHaveLength(1);
+    expect(runtimeCalls).toBe(1);
+    expect(reviewCalls).toBe(2);
+    await service.closeRuntimes();
+    store.close();
+  });
+
+  it("keeps the same Candidate retryable after another transport failure and never auto-starts semantic repair", async () => {
+    const store = new Store(":memory:");
+    const blocked = blockCandidateForUncertainty(store, {
+      decision: {
+        reasonCode: "supervisor_transport_unavailable",
+        rationale: "The independent reviewer transport was unavailable.",
+        evaluator: "system",
+        evaluatorModel: "deterministic-transport-recovery-v1",
+        epistemicStatus: "degraded",
+      },
+    });
+    let runtimeCalls = 0;
+    let reviewCalls = 0;
+    const audits = [transportUnavailableAudit(blocked.criteria), continuationAudit("A semantic correction is required.")];
+    const reviewSettled: SupervisorReviewer["reviewSettled"] = async () => structuredClone(audits[reviewCalls++]!);
+    const service = createCoreApplication({
+      persistence: corePersistence(store), workspace: "/tmp",
+      runtimeFactory: () => { runtimeCalls += 1; return new DeferredRuntime(); },
+      runtimeDefaults: { supervisorReviewer: {
+        evaluator: "llm", model: "scripted-reviewer",
+        reviewSettled, reviewRelaxed: reviewSettled,
+        async reviewAttemptFailure() { throw new Error("unused"); },
+      } },
+    });
+    const originalAttempt = corePersistence(store).attempts.getAttemptForRun(blocked.run.id, 1)!;
+    const firstRecovery = service.getSupervisorReviewRecovery(blocked.run.id);
+    const unavailable = await service.retrySupervisorReview({
+      runId: blocked.run.id, expectedAttemptId: originalAttempt.id,
+      expectedReviewRevision: firstRecovery.reviewRevision!, actorId: "operator:test",
+      reason: "Retry after provider recovery was reported.",
+    });
+    expect(unavailable).toMatchObject({
+      reviewOutcome: "transport_unavailable", taskRunStatus: "blocked", attemptCreated: false,
+      nextReviewRevision: expect.stringMatching(/^supervisor-review-v1:[0-9a-f]{64}$/),
+    });
+    expect(unavailable.nextReviewRevision).not.toBe(firstRecovery.reviewRevision);
+    expect(corePersistence(store).attempts.getAttemptForRun(blocked.run.id, 1)).toMatchObject({
+      id: originalAttempt.id, version: originalAttempt.version, status: "blocked", active: false,
+    });
+    expect(corePersistence(store).attempts.getCandidateForAttempt(originalAttempt.id)).toMatchObject({
+      id: blocked.candidate.id, status: "rejected", responseHash: blocked.candidate.responseHash,
+    });
+
+    const semanticGap = await service.retrySupervisorReview({
+      runId: blocked.run.id, expectedAttemptId: originalAttempt.id,
+      expectedReviewRevision: unavailable.nextReviewRevision!, actorId: "operator:test",
+      reason: "Retry the independent review once more.",
+    });
+    expect(semanticGap).toMatchObject({
+      reviewOutcome: "blocked", taskRunStatus: "blocked", attemptCreated: false,
+      completionGatePassed: false,
+    });
+    expect(semanticGap).not.toHaveProperty("nextReviewRevision");
+    expect(store.getRun(blocked.run.id)).toMatchObject({
+      status: "blocked", attempt: 1,
+      supervision: { latestDecision: { action: "block_taskrun", reasonCode: "auto_fixable_gate_failures", status: "executed" } },
+      continuations: [],
+    });
+    expect(service.getSupervisorReviewRecovery(blocked.run.id)).toMatchObject({
+      eligible: false, reasonCode: "supervisor_review_not_transport_failure", reviewRevision: null,
+    });
+    expect(corePersistence(store).attempts.getCandidateForAttempt(originalAttempt.id)?.status).toBe("rejected");
+    expect(runtimeCalls).toBe(0);
+    expect(reviewCalls).toBe(2);
+    await service.closeRuntimes();
+    store.close();
+  });
+
+  it("fails closed when persisted review state is incomplete or a transport verdict claims completion", async () => {
+    const unavailableStore = new Store(":memory:");
+    const unavailable = blockCandidateForUncertainty(unavailableStore, {
+      decision: { reasonCode: "supervisor_transport_unavailable" },
+    });
+    const unavailableService = createCoreApplication({
+      persistence: corePersistence(unavailableStore), workspace: "/tmp",
+      runtimeFactory: () => new DeferredRuntime(),
+    });
+    unavailableStore.db.prepare("UPDATE runs SET attempt=attempt+1 WHERE id=?").run(unavailable.run.id);
+    expect(unavailableService.getSupervisorReviewRecovery(unavailable.run.id)).toMatchObject({
+      eligible: false, reasonCode: "supervisor_review_state_unavailable", reviewRevision: null,
+    });
+    await unavailableService.closeRuntimes();
+    unavailableStore.close();
+
+    const contradictoryStore = new Store(":memory:");
+    const contradictory = blockCandidateForUncertainty(contradictoryStore, {
+      decision: { reasonCode: "supervisor_transport_unavailable" },
+    });
+    const contradictoryAudit = passingTestAudit();
+    contradictoryAudit.reasonCode = "supervisor_transport_unavailable";
+    const contradictoryService = createCoreApplication({
+      persistence: corePersistence(contradictoryStore), workspace: "/tmp",
+      runtimeFactory: () => new DeferredRuntime(),
+      runtimeDefaults: { supervisorReviewer: reviewer(contradictoryAudit) },
+    });
+    const recovery = contradictoryService.getSupervisorReviewRecovery(contradictory.run.id);
+    await expect(contradictoryService.retrySupervisorReview({
+      runId: contradictory.run.id,
+      expectedAttemptId: contradictory.attempt.id,
+      expectedReviewRevision: recovery.reviewRevision!,
+      actorId: "operator:test",
+      reason: "Reject an internally contradictory retry verdict.",
+    })).rejects.toThrow("transport unavailability with a passing Completion Gate");
+    expect(contradictoryStore.getRun(contradictory.run.id)).toMatchObject({ status: "blocked", attempt: 1 });
+    expect(contradictoryStore.listSupervisorDecisions(contradictory.run.id)).toHaveLength(1);
+    expect(corePersistence(contradictoryStore).attempts.getCandidateForAttempt(contradictory.attempt.id))
+      .toMatchObject({ status: "rejected" });
+    await contradictoryService.closeRuntimes();
+    contradictoryStore.close();
+  });
+
+  it("discards a completed review when Resume changes the Attempt during the provider call", async () => {
+    const store = new Store(":memory:");
+    const blocked = blockCandidateForUncertainty(store, {
+      decision: {
+        reasonCode: "supervisor_transport_unavailable",
+        rationale: "The independent reviewer transport was unavailable.",
+        evaluator: "system",
+        evaluatorModel: "deterministic-transport-recovery-v1",
+        epistemicStatus: "degraded",
+      },
+    });
+    let releaseReview!: () => void;
+    let markReviewStarted!: () => void;
+    const reviewStarted = new Promise<void>((resolve) => { markReviewStarted = resolve; });
+    const reviewSettled: SupervisorReviewer["reviewSettled"] = async () => {
+      markReviewStarted();
+      await new Promise<void>((resolve) => { releaseReview = resolve; });
+      return passingTestAudit();
+    };
+    let runtimeCalls = 0;
+    const service = createCoreApplication({
+      persistence: corePersistence(store), workspace: "/tmp",
+      runtimeFactory: () => { runtimeCalls += 1; return new DeferredRuntime(); },
+      runtimeDefaults: { supervisorReviewer: {
+        evaluator: "llm", model: "latched-reviewer",
+        reviewSettled, reviewRelaxed: reviewSettled,
+        async reviewAttemptFailure() { throw new Error("unused"); },
+      } },
+    });
+    const attempt = corePersistence(store).attempts.getAttemptForRun(blocked.run.id, 1)!;
+    const recovery = service.getSupervisorReviewRecovery(blocked.run.id);
+    const retry = service.retrySupervisorReview({
+      runId: blocked.run.id, expectedAttemptId: attempt.id,
+      expectedReviewRevision: recovery.reviewRevision!, actorId: "operator:test",
+      reason: "Retry while another operator action may race.",
+    });
+    await reviewStarted;
+    await expect(service.resume(blocked.run.id)).resolves.toMatchObject({ status: "running", attempt: 2 });
+    releaseReview();
+    await expect(retry).rejects.toMatchObject({ code: "task_run.supervisor_review_stale" });
+
+    expect(store.getRun(blocked.run.id)).toMatchObject({ status: "running", attempt: 2 });
+    expect(store.listSupervisorDecisions(blocked.run.id)).toHaveLength(1);
+    expect(store.listLatestGateEvaluations(blocked.run.id).map((gate) => gate.id).sort())
+      .toEqual(blocked.gates.map((gate) => gate.id).sort());
+    expect(corePersistence(store).attempts.getCandidateForAttempt(attempt.id)).toMatchObject({
+      id: blocked.candidate.id, status: "rejected",
+    });
+    expect(runtimeCalls).toBe(1);
+    await service.closeRuntimes();
+    store.close();
+  });
+
+  it("reconstructs review recovery for a transport-blocked Run persisted before the command existed", async () => {
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const directory = await mkdtemp(`${process.env.TMPDIR ?? "/tmp"}/tagent-review-retry-upgrade-`);
+    const filename = `${directory}/tagent.db`;
+    let service: ReturnType<typeof createCoreApplication> | undefined;
+    let reopened: Store | undefined;
+    try {
+      const original = new Store(filename);
+      const blocked = blockCandidateForUncertainty(original, {
+        requestId: "persisted-before-review-retry",
+        decision: {
+          reasonCode: "supervisor_transport_unavailable",
+          evaluator: "system",
+          evaluatorModel: "deterministic-transport-recovery-v1",
+          epistemicStatus: "degraded",
+        },
+      });
+      original.claimTaskRunCommand({
+        principalId: "gateway-upgrade-test",
+        taskRunId: blocked.run.id,
+        commandId: "interrupted-review-command",
+        commandType: "task_run.retry_supervisor_review",
+        canonicalPayload: JSON.stringify({ type: "task_run.retry_supervisor_review" }),
+        targetAttemptId: blocked.attempt.id,
+        requestId: "interrupted-review-command",
+      });
+      original.close();
+
+      reopened = new Store(filename);
+      expect(reopened.getTaskRunCommand(
+        "gateway-upgrade-test", blocked.run.id, "interrupted-review-command",
+      )).toMatchObject({ state: "outcome_unknown" });
+      service = createCoreApplication({
+        persistence: corePersistence(reopened), workspace: directory,
+        runtimeFactory: () => new DeferredRuntime(),
+        runtimeDefaults: { supervisorReviewer: reviewer(passingTestAudit()) },
+      });
+      const recovery = service.getSupervisorReviewRecovery(blocked.run.id);
+      expect(recovery).toMatchObject({
+        eligible: true, failedDecisionId: blocked.decision.id,
+        reviewRevision: expect.stringMatching(/^supervisor-review-v1:[0-9a-f]{64}$/),
+      });
+      await expect(service.retrySupervisorReview({
+        runId: blocked.run.id,
+        expectedAttemptId: blocked.attempt.id,
+        expectedReviewRevision: recovery.reviewRevision!,
+        actorId: "operator:upgrade-test",
+        reason: "Retry a Candidate persisted by the prior release.",
+      })).resolves.toMatchObject({ reviewOutcome: "completed", attemptCreated: false });
+      expect(reopened.getSchemaVersion()).toBe(3);
+      expect(reopened.getRun(blocked.run.id)).toMatchObject({ status: "completed", attempt: 1 });
+    } finally {
+      await service?.closeRuntimes();
+      reopened?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("re-adjudicates the same blocked Candidate after the final uncertainty acceptance without launching an Agent", async () => {

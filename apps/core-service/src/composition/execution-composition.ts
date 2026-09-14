@@ -306,6 +306,7 @@ export function composeExecutionApplication(options: ExecutionCompositionOptions
     supervisor: options.persistence.supervisor,
   }, {
     eventHub,
+    supervisor,
     taskFinalized: (runId) => finalization.taskFinalized(runId),
   });
   const lifecycle = new ExecutionLifecycleService(state, collaborators.backgroundWork);

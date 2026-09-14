@@ -25,7 +25,7 @@ const PUBLIC_METHODS = {
     "updateSkillProfile", "deleteSkill", "deleteSkillProfile", "listWorkspaceSkills",
     "listWorkspaceSkillsProfile", "replaceWorkspaceSkills", "replaceWorkspaceSkillsProfile",
   ],
-  governance: ["acceptRunUncertainty"],
+  governance: ["acceptRunUncertainty", "getSupervisorReviewRecovery", "retrySupervisorReview"],
 } as const satisfies {
   [Group in keyof CoreApplicationServices]: readonly (keyof CoreApplicationServices[Group])[];
 };

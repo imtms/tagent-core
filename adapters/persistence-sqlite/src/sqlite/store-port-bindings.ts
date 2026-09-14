@@ -69,6 +69,7 @@ export function createStoreBackedPorts(
     taskRunCommands: Object.freeze({
       claimTaskRunCommand: mutate(store.claimTaskRunCommand.bind(store)),
       getTaskRunCommand: query(store.getTaskRunCommand.bind(store)),
+      getStartedTaskRunCommand: query(store.getStartedTaskRunCommand.bind(store)),
       settleTaskRunCommand: mutate(store.settleTaskRunCommand.bind(store)),
     }),
 

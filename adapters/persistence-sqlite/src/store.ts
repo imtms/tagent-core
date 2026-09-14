@@ -439,6 +439,16 @@ export class Store {
     };
   }
 
+  getStartedTaskRunCommand(taskRunId: string, commandType: string): TaskRunCommandReceipt | undefined {
+    const row = this.db.prepare(`SELECT principal_id as principalId,command_id as commandId
+      FROM task_run_command_receipts
+      WHERE task_run_id=? AND command_type=? AND status='started'
+      ORDER BY created_at,rowid LIMIT 1`).get(taskRunId, commandType) as {
+        principalId: string; commandId: string;
+      } | undefined;
+    return row ? this.getTaskRunCommand(row.principalId, taskRunId, row.commandId) : undefined;
+  }
+
   settleTaskRunCommand(
     principalId: string,
     taskRunId: string,

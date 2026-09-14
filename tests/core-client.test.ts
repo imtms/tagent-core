@@ -373,7 +373,7 @@ describe("channel v1 helpers", () => {
   it("sends explicit Session idempotency and decodes capabilities", async () => {
     const session = { id: "session-1", title: "Gateway", modelId: "gpt-5.6-sol", reasoningEffort: "high", createdAt: "2026-08-04T12:34:56.789Z", updatedAt: "2026-08-04T12:34:56.789Z", latestTaskRunStatus: null, latestTaskRunPhase: null };
     const capabilities = {
-      releaseVersion: "0.8.32", apiVersions: ["channel.v1"], eventSpecVersion: "1.0", persistenceSchemaVersion: 3,
+      releaseVersion: "0.8.33", apiVersions: ["channel.v1"], eventSpecVersion: "1.0", persistenceSchemaVersion: 3,
       commandTypes: ["task_run.steer"], eventTypes: ["task_run.started"],
       interactions: { approvalResolution: true, userInputSubmission: true },
       operator: { profileVersion: "1.0", endpointIds: ["channel.capabilities.get"], workspaceGoals: true, roadmapGenerationIdempotent: true },
@@ -421,6 +421,53 @@ describe("channel v1 helpers", () => {
       message: expect.stringContaining("response validation failed"),
       retryable: false,
     });
+  });
+
+  it("validates and decodes the dedicated Supervisor review retry command", async () => {
+    const revision = `supervisor-review-v1:${"a".repeat(64)}`;
+    const result = {
+      accepted: true as const,
+      taskRunId: "run/review",
+      attemptId: "attempt:run/review:1",
+      attemptCreated: false as const,
+      reviewOutcome: "completed" as const,
+      previousDecisionId: "decision-old",
+      decisionId: "decision-new",
+      completionGatePassed: true,
+      taskRunStatus: "completed" as const,
+    };
+    const response = {
+      data: { receipt: {
+        commandId: "review-command-1", taskRunId: "run/review",
+        type: "task_run.retry_supervisor_review", state: "succeeded", outcome: "accepted",
+        replayed: false, requestId: "review-command-1", result, error: null,
+        audit: { principalId: "gateway", origin: null },
+        createdAt: "2026-09-15T00:00:00.000Z", updatedAt: "2026-09-15T00:00:01.000Z",
+      } },
+      requestId: "review-command-1",
+    };
+    const fetchMock = vi.fn<CoreFetch>(async () => new Response(JSON.stringify(response), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    }));
+    const client = createCoreClient({ baseUrl: "https://core.example", fetch: fetchMock });
+    await expect(client.retrySupervisorReview("run/review", {
+      commandId: "review-command-1",
+      expectedAttemptId: "attempt:run/review:1",
+      type: "task_run.retry_supervisor_review",
+      payload: { expectedReviewRevision: revision, reason: "Provider recovered." },
+    })).resolves.toMatchObject({ type: "task_run.retry_supervisor_review", result });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://core.example/api/v1/task-runs/run%2Freview/commands");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      type: "task_run.retry_supervisor_review", payload: { expectedReviewRevision: revision },
+    });
+
+    await expect(client.retrySupervisorReview("run/review", {
+      commandId: "review-command-invalid",
+      expectedAttemptId: "attempt:run/review:1",
+      type: "task_run.retry_supervisor_review",
+      payload: { expectedReviewRevision: "stale", reason: "Provider recovered." },
+    })).rejects.toMatchObject({ code: "client.protocol_mismatch" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("claims and acknowledges consumers with ABI-validated cursors", async () => {

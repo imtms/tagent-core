@@ -12,6 +12,7 @@ export interface TaskRunCommandReceiptRepository {
     requestId: string;
   }): { receipt: TaskRunCommandReceipt; claimed: boolean };
   getTaskRunCommand(principalId: string, taskRunId: string, commandId: string): TaskRunCommandReceipt | undefined;
+  getStartedTaskRunCommand(taskRunId: string, commandType: string): TaskRunCommandReceipt | undefined;
   settleTaskRunCommand(
     principalId: string,
     taskRunId: string,

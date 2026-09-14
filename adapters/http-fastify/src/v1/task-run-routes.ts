@@ -39,7 +39,8 @@ export function registerTaskRunV1Routes(app: FastifyInstance, dependencies: Chan
   }, async (request) => {
     const { taskRunId } = request.params as TaskRunParams;
     const run = requireChannelTaskRun(request, taskRuns, taskRunId);
-    return successEnvelope(request, encodeAbi(TaskRunSchema, mapTaskRun(run)));
+    const reviewRecovery = service.getSupervisorReviewRecovery(taskRunId);
+    return successEnvelope(request, encodeAbi(TaskRunSchema, mapTaskRun(run, reviewRecovery)));
   });
 
   app.post("/api/v1/task-runs/:taskRunId/commands", {
@@ -100,13 +101,32 @@ export function registerTaskRunV1Routes(app: FastifyInstance, dependencies: Chan
       taskRunCommands.settleTaskRunCommand(principalId, taskRunId, command.commandId, "failed", {}, apiError(request, mismatch));
       throw mismatch;
     }
+    if (command.type === "task_run.retry_supervisor_review") {
+      const owner = taskRunCommands.getStartedTaskRunCommand(taskRunId, command.type);
+      if (owner && (owner.principalId !== principalId || owner.commandId !== command.commandId)) {
+        const occupied = conflict("task_run.supervisor_review_in_progress", "Another Supervisor review retry is already in progress", {
+          commandId: owner.commandId,
+        });
+        taskRunCommands.settleTaskRunCommand(principalId, taskRunId, command.commandId, "failed", {}, apiError(request, occupied));
+        throw occupied;
+      }
+    }
     try {
       const result = await executeTaskRunCommand(dependencies, taskRunId, command, principalId);
       taskRunCommands.settleTaskRunCommand(principalId, taskRunId, command.commandId, "succeeded", result);
     } catch (error) {
+      const applicationConflict = error as { code?: unknown; details?: unknown; message?: unknown };
       const mapped = error instanceof V1HttpError
         ? error
-        : conflict("task_run.invalid_transition", error instanceof Error ? error.message : String(error));
+        : typeof applicationConflict?.code === "string"
+          && applicationConflict.code.startsWith("task_run.supervisor_review_")
+          ? conflict(
+              applicationConflict.code,
+              typeof applicationConflict.message === "string" ? applicationConflict.message : "Supervisor review retry was rejected",
+              applicationConflict.details && typeof applicationConflict.details === "object"
+                ? applicationConflict.details as Record<string, unknown> : {},
+            )
+          : conflict("task_run.invalid_transition", error instanceof Error ? error.message : String(error));
       taskRunCommands.settleTaskRunCommand(principalId, taskRunId, command.commandId, "failed", {}, apiError(request, mapped));
       throw mapped;
     }

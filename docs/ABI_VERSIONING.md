@@ -65,6 +65,10 @@ Fastify decodes ingress and encodes egress with `@tagent/abi`. `@tagent/core-cli
 
 `GET /api/v1/capabilities` publishes the current release, schema version, command/event catalogs, typed interactions, base Operator endpoint IDs, Approval readiness, receipt recovery, retention, and enforced limits. Gateway must negotiate it before enabling Channel traffic.
 
+The 0.8.33 coordinated release adds `task_run.retry_supervisor_review` to the closed command catalog and an optional `TaskRun.supervisorReviewRecovery` projection. It keeps `/api/v1`, event spec `1.0`, SQLite revision `3`, state protocol `tagent-core/state-0.8-r3`, and profile `1.0`: no route, public event, or durable column is added. The command's opaque `supervisor-review-v1:*` token is a concurrency revision, not a new API or persistence-schema version.
+
+Matching `@tagent/abi` and `@tagent/core-client` packages are required to use the command. An older Core omits the optional recovery projection and command catalog entry, so a new Gateway must leave the control disabled. An older strict ABI client pointed at the new Core rejects the expanded closed `commandTypes` catalog and therefore fails closed during capability negotiation; its existing command wire shapes are otherwise unchanged. Deploy the coordinated Core/ABI/client release rather than mixing these tuples.
+
 `operator.read.v1` is negotiated independently through `GET /api/v1/operator/capabilities`. It freezes bounded public Session and TaskRun summaries, dual-scope enforcement, immutable keyset ordering, cursor bindings, snapshot membership, read-committed values, and no-expiry/no-deletion retention.
 
 ## Full-feature profiles

@@ -11,6 +11,8 @@ export function blockCandidateForUncertainty(
     statuses?: Array<"unsupported" | "blocked" | "contradicted">;
     response?: string;
     requestId?: string;
+    decision?: Partial<Pick<SupervisorDecision,
+      "reasonCode" | "rationale" | "evaluator" | "evaluatorModel" | "epistemicStatus">>;
   } = {},
 ) {
   const sessionId = options.sessionId ?? store.createSession().id;
@@ -73,10 +75,13 @@ export function blockCandidateForUncertainty(
   });
   for (const gate of gates) store.recordGateEvaluation(gate);
   const decision: SupervisorDecision = {
-    id: randomUUID(), runId: run.id, evaluator: "llm", evaluatorModel: "fixture-supervisor",
+    id: randomUUID(), runId: run.id,
+    evaluator: options.decision?.evaluator ?? "llm",
+    evaluatorModel: options.decision?.evaluatorModel ?? "fixture-supervisor",
     attempt: run.attempt, checkpointSeq, trigger: "settled", action: "block_taskrun",
-    reasonCode: "irreducible_uncertainty", rationale: "An external dependency prevents full support.",
-    confidence: 1, epistemicStatus: "model_assessed", instruction: "",
+    reasonCode: options.decision?.reasonCode ?? "irreducible_uncertainty",
+    rationale: options.decision?.rationale ?? "An external dependency prevents full support.",
+    confidence: 1, epistemicStatus: options.decision?.epistemicStatus ?? "model_assessed", instruction: "",
     candidateResponseHash: candidate.responseHash, status: "proposed", error: "", createdAt, executedAt: null,
   };
   store.recordSupervisorDecision(decision);

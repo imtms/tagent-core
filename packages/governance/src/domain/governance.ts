@@ -133,6 +133,34 @@ export interface SupervisorDecision {
   executedAt: number | null;
 }
 
+export type SupervisorReviewRecoveryReasonCode =
+  | "supervisor_transport_unavailable"
+  | "task_run_not_blocked"
+  | "supervisor_review_not_transport_failure"
+  | "supervisor_review_state_unavailable"
+  | "task_run_has_active_execution"
+  | "task_run_has_pending_interactions";
+
+/** Publicly projectable eligibility for retrying only the preserved Candidate's semantic review. */
+export interface SupervisorReviewRecovery {
+  eligible: boolean;
+  reasonCode: SupervisorReviewRecoveryReasonCode;
+  failedDecisionId: string | null;
+  reviewRevision: string | null;
+}
+
+export interface RetriedSupervisorReviewResult {
+  taskRunId: string;
+  attemptId: string;
+  attemptCreated: false;
+  reviewOutcome: "completed" | "blocked" | "transport_unavailable";
+  previousDecisionId: string;
+  decisionId: string;
+  completionGatePassed: boolean;
+  taskRunStatus: "completed" | "blocked";
+  nextReviewRevision?: string;
+}
+
 export interface ApprovalRequest {
   id: string;
   runId: string;
