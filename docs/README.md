@@ -13,7 +13,7 @@ This directory contains the maintained contracts for the current TAgent Core mai
 - [Modular monolith](MODULAR_MONOLITH.md) — workspace map, dependency direction, composition roots, and Core/Web separation.
 - [Naming conventions](NAMING_CONVENTIONS.md) — canonical domain and wire terminology.
 - [Workspace Goals](WORKSPACE_GOALS.md) — Workspace direction, user-approved Goal Roadmaps, guided TaskRuns, verified evidence, and explicit closure.
-- [Skills center](SKILLS.md) — shared upload/edit/delete lifecycle, per-Workspace references, multi-Skill TaskRun snapshots, native Pi execution, and security limits.
+- [Skills center](SKILLS.md) — shared upload/edit/delete lifecycle, per-Workspace references, multi-Skill TaskRun snapshots, Attempt execution, and security limits.
 
 ## ABI and HTTP
 
@@ -25,7 +25,7 @@ This directory contains the maintained contracts for the current TAgent Core mai
 
 - [Persistence and recovery](PERSISTENCE_AND_RECOVERY.md) — current SQLite schema, receipts, writer fencing, Unit of Work, Generation handoff, and crash recovery.
 - [Gateway profile release tuple](GATEWAY_PROFILE_COMPATIBILITY.md) — exact Core/profile/SDK identity, feature negotiation, CI ownership, and rollout.
-- [Runtime](RUNTIME.md) — in-process AgentHarness boundary, Pi dependency containment, `TaskRun`/`Attempt` execution, compaction, provider compatibility, timeouts, and tool authority.
+- [Runtime](RUNTIME.md) — in-process `pi-ai` runtime kernel boundary, Pi dependency containment, `TaskRun`/`Attempt` execution, compaction, provider compatibility, timeouts, and tool authority.
 - [Execution reliability and efficiency](EXECUTION_EFFICIENCY.md) — snapshot edits, Artifact spill, project context, batching, context projection, Bash repeat protection, and continuation stalls.
 - [Supervisor](SUPERVISOR.md) — trusted Bash evidence, bounded LLM review, approvals, candidate delivery, and continuations.
 - [TaskRun finalization](TASKRUN_FINALIZATION.md) — plan-key convergence, delivery ordering, fresh required checks, final gate audit, and blocked-Run recovery.

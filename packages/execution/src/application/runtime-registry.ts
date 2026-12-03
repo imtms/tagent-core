@@ -34,6 +34,20 @@ export class RuntimeRegistry {
     }
   }
 
+  public async disposeRuntime(runtime: AttemptRuntimePort, runId: RunId): Promise<boolean> {
+    try { await runtime.dispose(); return true; }
+    catch (error) {
+      // A rejected waiter is not proof that an effect stopped. Retain all
+      // ownership so shutdown cannot release resources used by that effect.
+      try {
+        this.dependencies.eventHub.publish(this.state.persistence.events.appendEvent(runId, "runtime.abort.failed", {
+          phase: "dispose", error: error instanceof Error ? error.message : String(error),
+        }));
+      } catch { /* A failed audit write cannot authorize downstream cleanup. */ }
+      return false;
+    }
+  }
+
   async compact(runId: RunId, instructions?: string) {
     const runtime = this.state.runtimes.get(runId);
     if (!runtime?.compact) return "inactive" as const;
@@ -65,9 +79,6 @@ export class RuntimeRegistry {
         // Terminal/cancel/recovery mutations fence out stale in-memory drafts.
       }
     }
-    this.state.checkpointTokens.clear();
-    this.state.lastCheckpointTranscriptSeq.clear();
-
     // Disposal requests cancellation and is the runtime-owned quiescence
     // barrier. Start every disposer before joining adjacent tasks so control
     // delivery and execution promises that are waiting on a runtime can settle.
@@ -78,6 +89,8 @@ export class RuntimeRegistry {
       ...executionTasks,
     ]);
 
+    this.state.checkpointTokens.clear();
+    this.state.lastCheckpointTranscriptSeq.clear();
     this.state.preparationTasks.clear();
     this.state.controlDeliveryTasks.clear();
     this.state.executionTasks.clear();

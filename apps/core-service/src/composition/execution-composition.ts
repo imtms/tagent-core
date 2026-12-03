@@ -1,9 +1,5 @@
 import { createInProcessRuntime } from "@tagent/runtime-pi/factory";
-import {
-  OpenAiResponseHeaderTimeoutError,
-  readOpenAiChatContent,
-  type OpenAiUsage,
-} from "./openai-sse.js";
+import { completeText } from "@tagent/runtime-pi";
 import { TaskRunSupervisor } from "./supervisor.js";
 import {
   OpenAiSupervisorReviewer,
@@ -81,64 +77,45 @@ export interface ExecutionCompositionOptions {
 
 type CredentialBinding = { reference: CredentialReference; resolver: CredentialResolverPort };
 
-function createSessionInputModelPort(model: RuntimeModelSpec, credential: CredentialBinding, timeoutMs: number): SessionInputModelPort {
+function toModelUsage(usage: import("@tagent/execution/ports").RuntimeUsage) {
+  return { ...usage, cost: usage.cost.total };
+}
+
+function createSessionInputModelPort(model: RuntimeModelSpec, credential: CredentialBinding, timeoutMs: number, signal: AbortSignal): SessionInputModelPort {
   return { contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens, request: async ({ prompt }) => {
-    const apiKey = await credential.resolver.resolve(credential.reference);
-    if (!apiKey) throw new Error(`Missing configured credential: ${credential.reference}`);
-    const controller = new AbortController();
-    const usage: OpenAiUsage[] = [];
-    const headerTimer = setTimeout(() => controller.abort(new OpenAiResponseHeaderTimeoutError(timeoutMs)), timeoutMs);
-    let response: Response;
-    try {
-      response = await fetch(`${model.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model: model.id,
-          messages: [{ role: "user", content: prompt }],
-          temperature: 0,
-          max_completion_tokens: model.maxTokens,
-          response_format: { type: "json_object" },
-          stream: true,
-        }),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(headerTimer);
-    }
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`LLM router API ${response.status}: ${body.slice(0, 300)}`);
-    }
-    const output = await readOpenAiChatContent(response, {
-      idleTimeoutMs: timeoutMs,
-      controller,
-      onUsage: (observed) => usage.push(observed),
-    });
-    if (!output) throw new Error("LLM router returned no JSON content");
+    const result = await completeText({ model, credential, prompt, timeoutMs, signal, jsonObject: true });
     return {
-      value: JSON.parse(output),
-      usage: usage.map((observed) => ({ model: model.id, ...observed })),
+      value: result.text,
+      usage: result.usage.totalTokens ? [{ model: model.id, ...toModelUsage(result.usage) }] : [],
+      ...(result.failure ? { error: result.failure.message } : {}),
     };
   } };
 }
 
 export function composeExecutionApplication(options: ExecutionCompositionOptions): CoreApplicationCoordinator {
+  const modelCalls = new AbortController();
   const runtimeFactory = options.runtimeFactory ?? createInProcessRuntime;
   const runtimeDefaults = options.runtimeDefaults ?? {};
-  if (runtimeDefaults.routerModel && runtimeDefaults.routerModel.api !== "openai-completions") {
+  const routerModel = runtimeDefaults.routerModel ?? runtimeDefaults.model as RuntimeModelSpec | undefined;
+  const supervisorModel = runtimeDefaults.supervisorModel ?? runtimeDefaults.model as RuntimeModelSpec | undefined;
+  if ((runtimeDefaults.routerModel || runtimeDefaults.credential) && routerModel && routerModel.api !== "openai-completions") {
     throw new Error("Router supports only openai-completions; configure TAGENT_ROUTER_API=openai-completions and an explicit TAGENT_ROUTER_API_BASE");
   }
-  if (runtimeDefaults.supervisorModel && runtimeDefaults.supervisorModel.api !== "openai-completions") {
+  if ((runtimeDefaults.supervisorModel || (!runtimeDefaults.supervisorReviewer && runtimeDefaults.credential))
+    && supervisorModel && supervisorModel.api !== "openai-completions") {
     throw new Error("Supervisor supports only openai-completions; configure TAGENT_SUPERVISOR_API=openai-completions and an explicit TAGENT_SUPERVISOR_API_BASE");
   }
-  const reviewer = runtimeDefaults.supervisorReviewer ?? (runtimeDefaults.model && runtimeDefaults.credential
+  const supervisorFallbackModel = runtimeDefaults.supervisorModel && runtimeDefaults.model?.api === "openai-completions"
+    ? runtimeDefaults.model as RuntimeModelSpec
+    : undefined;
+  const reviewer = runtimeDefaults.supervisorReviewer ?? (supervisorModel && runtimeDefaults.credential
     ? new OpenAiSupervisorReviewer({
-        model: runtimeDefaults.supervisorModel ?? runtimeDefaults.model as RuntimeModelSpec,
-        fallbackModel: runtimeDefaults.supervisorModel ? runtimeDefaults.model as RuntimeModelSpec : undefined,
+        signal: modelCalls.signal,
+        model: supervisorModel,
+        fallbackModel: supervisorFallbackModel,
         credential: runtimeDefaults.credential,
         timeoutMs: runtimeDefaults.supervisorTimeoutMs ?? runtimeDefaults.providerTimeoutMs,
-        onUsage: (runId, model, usage) => options.persistence.taskRuns.recordModelUsage(runId, "supervisor", model, usage),
+        onUsage: (runId, model, usage) => options.persistence.taskRuns.recordModelUsage(runId, "supervisor", model, toModelUsage(usage)),
       })
     : process.env.VITEST ? new TestSupervisorReviewer() : undefined);
   if (!reviewer) throw new Error("LLM Supervisor reviewer requires a configured model and API key");
@@ -151,12 +128,10 @@ export function composeExecutionApplication(options: ExecutionCompositionOptions
     markExecuted: (...args) => supervisor.markExecuted(...args),
     isReviewError: (error) => error instanceof SupervisorReviewError,
   };
-  const routerModel = runtimeDefaults.routerModel
-    ?? runtimeDefaults.model as RuntimeModelSpec | undefined;
   const routerTimeoutMs = runtimeDefaults.routerTimeoutMs ?? 5_000;
   const sessionRouter = new SessionInputRouter({
     model: routerModel && runtimeDefaults.credential
-      ? createSessionInputModelPort(routerModel, runtimeDefaults.credential, routerTimeoutMs)
+      ? createSessionInputModelPort(routerModel, runtimeDefaults.credential, routerTimeoutMs, modelCalls.signal)
       : undefined,
   });
   const projectContextSource = createProjectContextSource(options.workspace, options.projectRuleFiles);
@@ -291,7 +266,7 @@ export function composeExecutionApplication(options: ExecutionCompositionOptions
     workspaceGoalRunReconciled: (runId) => finalization.workspaceGoalRunReconciled(runId),
   });
   const roadmapGenerator = runtimeDefaults.workspaceGoalRoadmapGenerator
-    ?? (routerModel && runtimeDefaults.credential ? new OpenAiWorkspaceGoalRoadmapGenerator({ model: routerModel, credential: runtimeDefaults.credential, timeoutMs: routerTimeoutMs }) : undefined);
+    ?? (routerModel && runtimeDefaults.credential ? new OpenAiWorkspaceGoalRoadmapGenerator({ signal: modelCalls.signal, model: routerModel, credential: runtimeDefaults.credential, timeoutMs: routerTimeoutMs }) : undefined);
   const workspaceGoals = new CoreWorkspaceGoalApplication(options.persistence.workspaceGoals, admission, roadmapGenerator, options.persistence.sessions, options.persistence.workspaceGoalOperations);
   finalization.bind({
     dispatchSessionInbox: (sessionId) => admission.dispatchSessionInbox(sessionId),
@@ -332,7 +307,7 @@ export function composeExecutionApplication(options: ExecutionCompositionOptions
     workspaceGoals,
     skills,
     governance,
-  }));
+  }), () => modelCalls.abort(new Error("Core application is shutting down")));
   if ((options.startupOptions?.startupMode ?? "automatic") === "automatic") {
     coordinator.initialize();
     coordinator.startBackgroundWork();

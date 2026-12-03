@@ -40,13 +40,6 @@ export type {
 export { ManagedGenerationAdapter } from "./composition/managed-generation-adapter.js";
 export type { ManagedGenerationAdapterOptions } from "./composition/managed-generation-adapter.js";
 export {
-  OpenAiResponseHeaderTimeoutError,
-  OpenAiSseIdleTimeoutError,
-  readOpenAiChatContent,
-  readOpenAiChatSse,
-} from "./composition/openai-sse.js";
-export type { OpenAiUsage } from "./composition/openai-sse.js";
-export {
   OpenAiSupervisorReviewer,
   SupervisorReviewError,
   TestSupervisorReviewer,

@@ -54,6 +54,12 @@ export class ControlInboxDispatcher {
     return active.catch(() => undefined).then(() => this.scheduleControlDelivery(runId, attempt));
   }
 
+  public async runtimeSettled(runId: RunId): Promise<void> {
+    // Finish delivered/rejected receipts before candidate review revokes the fence.
+    let delivery: Promise<void> | undefined;
+    while ((delivery = this.state.controlDeliveryTasks.get(runId))) await delivery;
+  }
+
   public async deliverControlInbox(runId: RunId, attempt: number) {
     const runtime = this.state.runtimes.get(runId);
     if (!runtime || this.state.closing) return;
@@ -88,46 +94,31 @@ export class ControlInboxDispatcher {
       try {
         const result = item.kind === "steer" ? await runtime.steer(item.content) : runtime.followUp ? await runtime.followUp(item.content) : "settled";
         if (result === "accepted") {
-          try {
-            const completion = this.state.persistence.runtimeMutations.completeControlDelivery(
-              fenceContext,
-              item.id,
-              "delivered",
-            );
-            this.dependencies.eventHub.publish(completion.event);
-          } catch {
-            this.state.persistence.controlInbox.completeControlItem(item.id, "superseded", "Attempt advanced during delivery");
-            return;
-          }
+          if (!this.finishControlDelivery(fenceContext, item.id, "delivered")) return;
           continue;
         }
-        try {
-          const completion = this.state.persistence.runtimeMutations.completeControlDelivery(
-            fenceContext,
-            item.id,
-            "rejected",
-            "pi_settled",
-          );
-          this.dependencies.eventHub.publish(completion.event);
-        } catch {
-          this.state.persistence.controlInbox.completeControlItem(item.id, "superseded", "Attempt advanced during delivery");
-        }
+        this.finishControlDelivery(fenceContext, item.id, "rejected", "pi_settled");
         return;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        try {
-          const completion = this.state.persistence.runtimeMutations.completeControlDelivery(
-            fenceContext,
-            item.id,
-            "rejected",
-            message,
-          );
-          this.dependencies.eventHub.publish(completion.event);
-        } catch {
-          this.state.persistence.controlInbox.completeControlItem(item.id, "superseded", "Attempt advanced during delivery");
-        }
+        this.finishControlDelivery(fenceContext, item.id, "rejected", error instanceof Error ? error.message : String(error));
         return;
       }
+    }
+  }
+
+  private finishControlDelivery(
+    fenceContext: { attemptId: string; expectedVersion: number; leaseToken: string; fence: number },
+    itemId: string,
+    status: "delivered" | "rejected",
+    error?: string,
+  ): boolean {
+    try {
+      const completion = this.state.persistence.runtimeMutations.completeControlDelivery(fenceContext, itemId, status, error);
+      this.dependencies.eventHub.publish(completion.event);
+      return true;
+    } catch {
+      this.state.persistence.controlInbox.completeControlItem(itemId, "superseded", "Attempt advanced during delivery");
+      return false;
     }
   }
 

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RuntimeMessage } from "@tagent/execution/ports";
-type AssistantMessage = Extract<RuntimeMessage, { role: "assistant" }>;
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { classifyProviderFailure, describeProviderFailure, isRetryableProviderFailure, providerRetryAfterHeaderMs, providerRetryAfterMs } from "@tagent/runtime-pi/provider-errors";
 
 function error(message: string, stopReason: AssistantMessage["stopReason"] = "error"): AssistantMessage {

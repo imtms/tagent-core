@@ -1,7 +1,7 @@
 import type { ProviderStreams, SimpleStreamOptions, StreamOptions } from "@earendil-works/pi-ai";
-import { providerRetryAfterHeaderMs } from "./provider-errors.js";
 
 const DISABLED_SDK_TIMEOUT_MS = 2_147_483_647;
+const OPENAI_DONE_SENTINEL = /(?:^|[\r\n])data:[ \t]*\[DONE\][ \t]*[\r\n]/;
 
 class ProviderIdleTimeoutError extends Error {
   constructor(readonly idleTimeoutMs: number) {
@@ -17,37 +17,56 @@ class ProviderIncompleteStreamError extends Error {
   }
 }
 
-function withOpenAiSseCompletionValidation(baseFetch: typeof fetch): typeof fetch {
+function wrapResponseBody(
+  response: Response,
+  createSource: (reader: ReadableStreamDefaultReader<Uint8Array>, releaseReader: () => void) => NonNullable<ConstructorParameters<typeof ReadableStream<Uint8Array>>[0]>,
+): Response {
+  if (!response.body) return response;
+  const reader = response.body.getReader();
+  let readerReleased = false;
+  const releaseReader = () => {
+    if (readerReleased) return;
+    readerReleased = true;
+    reader.releaseLock();
+  };
+  return new Response(new ReadableStream<Uint8Array>(createSource(reader, releaseReader)), {
+    headers: response.headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
+function withOpenAiCompletionValidation(baseFetch: typeof fetch, acceptJsonResponse: boolean): typeof fetch {
   return async (input, init) => {
     const response = await baseFetch(input, init);
-    if (!response.body || !response.ok || !response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-      return response;
+    if (!response.body || !response.ok) return response;
+    if (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+      if (!acceptJsonResponse) return response;
+      // Some Chat Completions endpoints return a complete JSON message even
+      // when streaming was requested. Let pi-ai decode its usage and disposition.
+      const reply = await response.json() as { choices?: { message?: unknown; finish_reason?: string }[] };
+      const choice = reply.choices?.[0];
+      const choices = choice?.message ? [{ delta: choice.message, finish_reason: choice.finish_reason ?? "stop", index: 0 }] : [];
+      const chunk = { ...reply, choices };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
     }
-    const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let tail = "";
     let sawDone = false;
-    let readerReleased = false;
-    const releaseReader = () => {
-      if (readerReleased) return;
-      readerReleased = true;
-      reader.releaseLock();
-    };
-    const body = new ReadableStream<Uint8Array>({
+    return wrapResponseBody(response, (reader, releaseReader) => ({
       async pull(controller) {
         try {
           const chunk = await reader.read();
           if (chunk.done) {
-            tail += decoder.decode();
-            sawDone ||= /(?:^|\r?\n)data:\s*\[DONE\]\s*(?:\r?\n|$)/.test(tail);
+            sawDone ||= OPENAI_DONE_SENTINEL.test(tail + decoder.decode() + "\n");
             releaseReader();
             if (!sawDone) controller.error(new ProviderIncompleteStreamError());
             else controller.close();
             return;
           }
-          const decoded = decoder.decode(chunk.value, { stream: true });
-          tail = (tail + decoded).slice(-256);
-          sawDone ||= /(?:^|\r?\n)data:\s*\[DONE\]\s*(?:\r?\n|$)/.test(tail);
+          const window = tail + decoder.decode(chunk.value, { stream: true });
+          sawDone ||= OPENAI_DONE_SENTINEL.test(window);
+          tail = window.slice(-256);
           controller.enqueue(chunk.value);
         } catch (error) {
           releaseReader();
@@ -58,33 +77,27 @@ function withOpenAiSseCompletionValidation(baseFetch: typeof fetch): typeof fetc
         await reader.cancel(reason).catch(() => undefined);
         releaseReader();
       },
-    });
-    return new Response(body, {
-      headers: response.headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
+    }));
   };
 }
 
 function withIdleTimeout(baseFetch: typeof fetch, idleTimeoutMs: number): typeof fetch {
   return async (input, init) => {
     const timeoutController = new AbortController();
-    const signals = [timeoutController.signal, init?.signal].filter((signal): signal is AbortSignal => Boolean(signal));
-    const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    const signal = init?.signal ? AbortSignal.any([timeoutController.signal, init.signal]) : timeoutController.signal;
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const armTimer = () => {
+    const clearTimer = () => {
       if (timer) clearTimeout(timer);
+      timer = undefined;
+    };
+    const armTimer = () => {
+      clearTimer();
       timer = setTimeout(() => {
         timedOut = true;
         timeoutController.abort(new ProviderIdleTimeoutError(idleTimeoutMs));
       }, idleTimeoutMs);
       timer.unref?.();
-    };
-    const clearTimer = () => {
-      if (timer) clearTimeout(timer);
-      timer = undefined;
     };
 
     armTimer();
@@ -92,21 +105,11 @@ function withIdleTimeout(baseFetch: typeof fetch, idleTimeoutMs: number): typeof
     try {
       response = await baseFetch(input, { ...init, signal });
     } catch (error) {
-      if (timedOut) throw new ProviderIdleTimeoutError(idleTimeoutMs);
-      throw error;
+      throw timedOut ? new ProviderIdleTimeoutError(idleTimeoutMs) : error;
     } finally {
       clearTimer();
     }
-    if (!response.body) return response;
-
-    const reader = response.body.getReader();
-    let readerReleased = false;
-    const releaseReader = () => {
-      if (readerReleased) return;
-      readerReleased = true;
-      reader.releaseLock();
-    };
-    const body = new ReadableStream<Uint8Array>({
+    return wrapResponseBody(response, (reader, releaseReader) => ({
       async pull(controller) {
         armTimer();
         try {
@@ -137,49 +140,26 @@ function withIdleTimeout(baseFetch: typeof fetch, idleTimeoutMs: number): typeof
         await reader.cancel(reason).catch(() => undefined);
         releaseReader();
       },
-    });
-    return new Response(body, {
-      headers: response.headers,
-      status: response.status,
-      statusText: response.statusText,
-    });
-  };
-}
-
-function withRetryAfterCapture(baseFetch: typeof fetch, onRetryAfter: (retryAfterMs: number | undefined) => void): typeof fetch {
-  return async (input, init) => {
-    onRetryAfter(undefined);
-    const response = await baseFetch(input, init);
-    onRetryAfter(response.ok ? undefined : providerRetryAfterHeaderMs(response.headers));
-    return response;
+    }));
   };
 }
 
 export function withProviderIdleTimeout(
   streams: ProviderStreams,
   idleTimeoutMs: number | undefined,
-  lifetimeSignal?: AbortSignal,
-  requireOpenAiDoneSentinel = false,
-  onRetryAfter?: (retryAfterMs: number | undefined) => void,
+  openAi: boolean,
+  acceptJsonResponse: boolean,
 ): ProviderStreams {
-  if (idleTimeoutMs === undefined && !lifetimeSignal && !requireOpenAiDoneSentinel && !onRetryAfter) return streams;
-  const hasTimeoutSetting = idleTimeoutMs !== undefined;
   let transportFetch: typeof fetch | undefined;
   if (idleTimeoutMs !== undefined && idleTimeoutMs > 0) transportFetch = withIdleTimeout(globalThis.fetch, idleTimeoutMs);
-  if (requireOpenAiDoneSentinel) transportFetch = withOpenAiSseCompletionValidation(transportFetch ?? globalThis.fetch);
-  if (onRetryAfter) transportFetch = withRetryAfterCapture(transportFetch ?? globalThis.fetch, onRetryAfter);
+  if (openAi) transportFetch = withOpenAiCompletionValidation(transportFetch ?? globalThis.fetch, acceptJsonResponse);
   const streamOptions = <T extends StreamOptions | SimpleStreamOptions>(options: T | undefined): T => ({
     ...options,
-    ...(hasTimeoutSetting ? {
-      ...(transportFetch ? { fetch: transportFetch } : {}),
-      // SDK timeouts are absolute deadlines. The transport wrapper above enforces
-      // the intended header/body inactivity timeout and refreshes it on every chunk.
-      // A configured value of zero disables the idle watchdog.
-      timeoutMs: DISABLED_SDK_TIMEOUT_MS,
-    } : transportFetch ? { fetch: transportFetch } : {}),
-    ...(lifetimeSignal ? {
-      signal: options?.signal ? AbortSignal.any([options.signal, lifetimeSignal]) : lifetimeSignal,
-    } : {}),
+    ...(transportFetch ? { fetch: transportFetch } : {}),
+    // SDK timeouts are absolute deadlines. The transport wrapper above enforces
+    // the intended header/body inactivity timeout and refreshes it on every chunk.
+    // A configured value of zero disables the idle watchdog.
+    ...(idleTimeoutMs !== undefined ? { timeoutMs: DISABLED_SDK_TIMEOUT_MS } : {}),
   }) as T;
   return {
     stream: (model, context, options) => streams.stream(model, context, streamOptions(options)),

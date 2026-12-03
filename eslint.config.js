@@ -55,7 +55,6 @@ const workspaceBoundaries = [
   workspaceBoundary("admission", ["packages/admission/src/**/*.{ts,tsx}"], ["@tagent/execution", "@tagent/governance"]),
   workspaceBoundary("memory", ["packages/memory/src/**/*.{ts,tsx}"], []),
   workspaceBoundary("runtime-pi", ["adapters/runtime-pi/src/**/*.{ts,tsx}"], ["@tagent/execution"], [
-    "@earendil-works/pi-agent-core",
     "@earendil-works/pi-ai",
   ]),
   workspaceBoundary("persistence-sqlite", ["adapters/persistence-sqlite/src/**/*.{ts,tsx}"], [

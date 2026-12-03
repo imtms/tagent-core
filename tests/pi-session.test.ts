@@ -1,53 +1,47 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
-import { createModels, type Context, type Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, createModels, getCurrentTools, type Context, type Model, type StreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxThinking } from "@earendil-works/pi-ai/providers/faux";
-import { PiRuntime, providerRetryDelayMs, type PiRuntimeOptions } from "@tagent/runtime-pi";
-import { deliverDeferredControls } from "../adapters/runtime-pi/src/pi-runtime.js";
+import { PiRuntime, type PiRuntimeOptions } from "@tagent/runtime-pi";
 import { Store } from "@tagent/persistence-sqlite/store";
 import { createRuntimeHost } from "@tagent/core-service/composition";
 import { attemptIdFor, canonicalRequestJson, requestHash, type AttemptRequestEnvelope } from "@tagent/execution/domain";
 import { credentialReference, type AttemptRequestEnvelopeRepository } from "@tagent/execution/ports";
 import { corePersistence } from "./support/test-persistence.js";
+import { modelResponse, testModel } from "./support/model-response.js";
 import { RunEventProbe } from "./support/event-probe.js";
 import { seededWireFaultScript, WireFaultServer, type WireFaultStep } from "./support/wire-fault-server.js";
 import { Type } from "typebox";
 
-describe("Pi AgentHarness integration", () => {
+describe("Pi runtime integration", () => {
   const testCredential = (value: string) => ({
     reference: credentialReference("TEST_API_KEY"),
     resolver: { resolve: () => value, configured: () => Boolean(value) },
   });
 
-  it("bounds provider retry backoff by watchdog budgets and Node timer limits", () => {
-    expect(providerRetryDelayMs(1, 1_200_000, 86_400_000)).toBe(1_000);
-    expect(providerRetryDelayMs(12, 1_200_000, 86_400_000)).toBe(1_199_999);
-    expect(providerRetryDelayMs(23)).toBe(2_147_483_647);
-    expect(providerRetryDelayMs(1_000, 1_200_000, 86_400_000)).toBe(1_199_999);
-    expect(providerRetryDelayMs(1, 10_000, 10_000, 5_000)).toBe(5_000);
-    expect(providerRetryDelayMs(1, 1_200, 10_000, 5_000)).toBe(1_199);
-  });
-  it("preserves deferred steer and follow-up delivery modes in queue order", async () => {
-    const delivered: Array<{ mode: "steer" | "followUp"; instruction: string }> = [];
-    const controls = [
-      { mode: "steer" as const, instruction: "correct the current answer" },
-      { mode: "followUp" as const, instruction: "then do the next task" },
-    ];
-    await deliverDeferredControls(controls, {
-      steer: async (instruction: string) => { delivered.push({ mode: "steer", instruction }); },
-      followUp: async (instruction: string) => { delivered.push({ mode: "followUp", instruction }); },
-    } as never);
-    expect(delivered).toEqual([
-      { mode: "steer", instruction: "correct the current answer" },
-      { mode: "followUp", instruction: "then do the next task" },
-    ]);
-    expect(controls).toEqual([]);
-  });
   function fauxModels(faux: ReturnType<typeof fauxProvider>) {
     const models = createModels();
-    models.setProvider(faux.provider);
+    // Faux does not serialize HTTP payloads; exercise the same awaited dispatch
+    // contract as real providers before consuming a scripted response.
+    const stream = (model: Model<string>, context: TranscriptContext, options?: StreamOptions) => {
+      const output = createAssistantMessageEventStream();
+      void (async () => {
+        try {
+          await options?.onPayload?.(JSON.parse(JSON.stringify(context)), model);
+          for await (const event of faux.provider.streamSimple(model, context, options)) output.push(event);
+          output.end();
+        } catch (error) {
+          output.push({ type: "error", reason: "error", error: fauxAssistantMessage([], {
+            stopReason: "error", errorMessage: error instanceof Error ? error.message : String(error),
+          }) });
+          output.end();
+        }
+      })();
+      return output;
+    };
+    models.setProvider({ ...faux.provider, stream, streamSimple: stream });
     return models;
   }
   function runtimeSpec(
@@ -83,13 +77,13 @@ describe("Pi AgentHarness integration", () => {
     faux.setResponses(responses);
     const store = new Store(":memory:");
     const session = store.createSession();
-    const run = store.createRun(session.id, "sdk session");
+    const run = store.createRun(session.id, "runtime integration");
     const eventProbe = new RunEventProbe();
     const runtime = new PiRuntime(runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Controlled prompt", model: faux.getModel(), models: fauxModels(faux), initialMessages: [], providerMaxRetries: 1, ...runtimeOverrides }, eventProbe.observe));
     return { faux, store, run, runtime, eventProbe };
   }
 
-  it("runs offline with controlled resources and persists the SDK transcript", async () => {
+  it("runs offline with controlled resources and persists the Attempt transcript", async () => {
     const { store, run, runtime } = await setup([fauxAssistantMessage("session ready")]);
     await runtime.prompt("hello");
     expect(runtime.getActiveToolNames().sort()).toEqual(["bash", "edit", "history_search", "ls", "patch", "read", "task_run", "write"]);
@@ -100,7 +94,62 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("extends the exact provider prefix with changed live checkpoints without persisting Core context", async () => {
+  it("orders startup controls after the prompt and consumes controls racing terminal admission", async () => {
+    const faux = fauxProvider({ models: [{ id: "admission", contextWindow: 32_000, maxTokens: 2_000 }] });
+    faux.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("final reply")]);
+    const store = new Store(":memory:");
+    const run = store.createRun(store.createSession().id, "admission race");
+    let late: Promise<"accepted" | "settled"> | undefined;
+    const runtime = new PiRuntime(runtimeSpec(store, run, {
+      workspace: process.cwd(), systemPrompt: "Controlled prompt", model: faux.getModel(), models: fauxModels(faux),
+    }, (event) => {
+      if (event.type === "transcript.updated" && event.data.role === "assistant" && !late) late = runtime.followUp("terminal control");
+    }));
+    try {
+      const early = runtime.steer("startup control");
+      await runtime.prompt("initial prompt");
+      expect(await early).toBe("accepted");
+      expect(await late).toBe("accepted");
+      const users = store.listTranscript(run.id).filter((message) => message.role === "user");
+      expect(users.map((message) => JSON.stringify(message.content))).toEqual([
+        '[{"type":"text","text":"initial prompt"}]',
+        '[{"type":"text","text":"startup control"}]',
+        '[{"type":"text","text":"terminal control"}]',
+      ]);
+      expect(store.listEvents(run.id).filter((event) => event.type === "message.completed")).toHaveLength(1);
+      expect(await runtime.followUp("too late")).toBe("settled");
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("settles startup waiters when cancelled before initialization finishes", async () => {
+    const { faux, store, runtime } = await setup([fauxAssistantMessage("must not dispatch")]);
+    const control = runtime.steer("startup control");
+    const prompt = runtime.prompt("initial prompt");
+    try {
+      await runtime.abort();
+      await prompt;
+      expect(await control).toBe("settled");
+      expect(faux.state.callCount).toBe(0);
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("refuses the next dispatch if the current Core authority outgrows the fixed input budget", async () => {
+    let live = "current authority";
+    const { faux, store, runtime } = await setup([
+      () => {
+        live = "authority ".repeat(30_000);
+        return fauxAssistantMessage([{ type: "toolCall", id: "grow-authority", name: "history_search", arguments: { query: "no-match" } }], { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage("must not dispatch"),
+    ], 10_000, { liveContext: () => live });
+    try {
+      await runtime.prompt("inspect");
+      expect(runtime.getError()).toContain("Fixed Core context");
+      expect(faux.state.callCount).toBe(1);
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("replaces the exact current authority tail without persisting Core context", async () => {
     const observed: Context[] = [];
     const attemptContext = "<TAGENT_CORE_ATTEMPT_CONTEXT>stable-contract</TAGENT_CORE_ATTEMPT_CONTEXT>";
     let liveContext = "<TAGENT_CORE_RUNTIME_CONTEXT>phase=discover</TAGENT_CORE_RUNTIME_CONTEXT>";
@@ -128,7 +177,8 @@ describe("Pi AgentHarness integration", () => {
         : "";
     };
     expect(observed).toHaveLength(2);
-    expect(observed[1].messages.slice(0, observed[0].messages.length)).toEqual(observed[0].messages);
+    expect(observed[1].messages.slice(0, observed[0].messages.length - 1)).toEqual(observed[0].messages.slice(0, -1));
+    expect(JSON.stringify(observed[1].messages)).not.toContain("phase=discover");
     expect(tailText(observed[0])).toContain("phase=discover");
     expect(tailText(observed[1])).toContain("phase=implement");
     expect(JSON.stringify(observed[1].messages.at(-1))).toContain("TAGENT_CORE_RUNTIME_CONTEXT");
@@ -143,12 +193,6 @@ describe("Pi AgentHarness integration", () => {
     expect(JSON.stringify(store.listTranscript(run.id))).not.toContain("TAGENT_CORE_ATTEMPT_CONTEXT");
     await runtime.dispose();
     store.close();
-  });
-
-  it("does not reach through the Pi Session storage API to rewind failed responses", async () => {
-    const source = await readFile(new URL("../adapters/runtime-pi/src/pi-runtime.ts", import.meta.url), "utf8");
-    expect(source).not.toContain("getStorage()");
-    expect(source).not.toContain("removeTrailingAssistantFromActiveContext");
   });
 
   it("recalls bounded same-Run durable history through the real Pi tool path", async () => {
@@ -175,10 +219,12 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("registers and explicitly invokes a Core-selected Skill through AgentHarness.skill", async () => {
+  it("registers and explicitly invokes a Core-selected Skill in the Attempt prompt", async () => {
     let observedUserPrompt = "";
+    let catalog = "";
     const faux = fauxProvider({ models: [{ id: "faux-skill", contextWindow: 32_000, maxTokens: 2_000 }] });
     faux.setResponses([(context) => {
+      catalog = JSON.stringify(context.messages.filter((message) => message.role === "system"));
       const user = [...context.messages].reverse().find((message) => message.role === "user");
       observedUserPrompt = user?.role === "user"
         ? typeof user.content === "string" ? user.content : user.content.filter((part) => part.type === "text").map((part) => part.text).join("")
@@ -191,13 +237,13 @@ describe("Pi AgentHarness integration", () => {
     const runtime = new PiRuntime(runtimeSpec(store, run, {
       workspace: process.cwd(), systemPrompt: "Controlled prompt", model: faux.getModel(), models: fauxModels(faux),
       initialMessages: [], providerMaxRetries: 0,
-      skills: [{ name: "release-check", description: "Verify a release", content: "Follow the release checklist exactly.", filePath: ".tagent/skills/release-check/abc/SKILL.md", sha256: "a".repeat(64) }],
-      selectedSkillName: "release-check",
+      skills: [{ name: "release-check", description: "Verify <release> & version", content: "Follow the release checklist exactly.", filePath: ".tagent/skills/release-check/abc/SKILL.md", sha256: "a".repeat(64) }],
     }));
     await runtime.invokeSkill("release-check", "Check version 1.2.3");
     expect(observedUserPrompt).toContain('<skill name="release-check" location=".tagent/skills/release-check/abc/SKILL.md">');
     expect(observedUserPrompt).toContain("Follow the release checklist exactly.");
     expect(observedUserPrompt).toContain("Check version 1.2.3");
+    expect(catalog).toContain("Verify &lt;release&gt; &amp; version");
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "skill.invoked", data: expect.objectContaining({ name: "release-check", sha256: "a".repeat(64) }) }),
     ]));
@@ -355,8 +401,90 @@ describe("Pi AgentHarness integration", () => {
     expect(retryContexts[1]?.messages.filter((message) => message.role === "assistant" && message.stopReason === "error")).toHaveLength(0);
     expect(JSON.stringify(retryContexts[1]?.messages)).not.toContain("TAgent internal continuation");
     expect(JSON.stringify(retryContexts[1]?.messages)).toBe(JSON.stringify(retryContexts[0]?.messages));
+    const accepted = store.listTranscript(run.id).find((message) => message.role === "assistant")!;
+    // The faux provider bills input tokens even for the first, failed request.
+    expect(store.getRun(run.id)!.usage.totalTokens).toBe(accepted.usage.totalTokens + accepted.usage.input);
     await runtime.dispose();
     store.close();
+  });
+
+  it("restores historical Bash and branch facts and excludes failed assistant/tool pairs", async () => {
+    let request = "";
+    const failed = fauxAssistantMessage([{ type: "toolCall", id: "failed-read", name: "read", arguments: { path: "discarded-call" } }]);
+    const { runtime, store } = await setup([(context) => {
+      request = JSON.stringify(context.messages);
+      return fauxAssistantMessage("restored");
+    }], 10_000, { initialMessages: [
+      { role: "bashExecution", command: "old-command", output: "old-output", exitCode: 7, cancelled: false, truncated: false, timestamp: 1 },
+      { role: "branchSummary", summary: "old-branch-decision", fromId: "branch", timestamp: 2 },
+      { ...failed, stopReason: "error", errorMessage: "discarded-failure" },
+      { role: "toolResult", toolCallId: "failed-read", toolName: "read", content: [{ type: "text", text: "discarded-result" }], isError: true, timestamp: 4 },
+    ] });
+    try {
+      await runtime.prompt("resume");
+      expect(request).toContain("old-command");
+      expect(request).toContain("old-output");
+      expect(request).toContain("old-branch-decision");
+      expect(request).not.toContain("discarded-");
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it.each([false, true])("keeps a short current request verbatim during overflow recovery (prior history: %s)", async (hasHistory) => {
+    let retried = "";
+    const { runtime, store } = await setup([
+      fauxAssistantMessage([], { stopReason: "error", errorMessage: "context window exceeded" }),
+      fauxAssistantMessage("old history summary"),
+      (context) => { retried = JSON.stringify(context.messages); return fauxAssistantMessage("recovered"); },
+    ], 10_000, { initialMessages: hasHistory ? [{ role: "user", content: "earlier turn", timestamp: 1 }] : [], providerMaxRetries: 0 });
+    try {
+      await runtime.prompt("keep this exact current request");
+      expect(retried).toContain("old history summary");
+      expect(retried).toContain("keep this exact current request");
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("rejects a truncated compaction summary without replacing history", async () => {
+    const { runtime, store, run } = await setup([fauxAssistantMessage("unfinished summary", { stopReason: "length" })],
+      10_000, { initialMessages: [{ role: "user", content: "original state", timestamp: 1 }] });
+    try {
+      await expect(runtime.compact()).rejects.toThrow();
+      expect(runtime.getMessages()).toHaveLength(1);
+      expect(store.listTranscript(run.id)).toHaveLength(0);
+      expect(store.getRun(run.id)!.usage.totalTokens).toBeGreaterThan(0);
+      expect(store.listEvents(run.id)).toContainEqual(expect.objectContaining({
+        type: "context.compaction.completed", data: expect.objectContaining({ error: expect.any(String) }),
+      }));
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("fits an oversized history into one summary request and keeps both ends", async () => {
+    let summaryInput = "";
+    const historical = { ...fauxAssistantMessage(`start-marker ${"旧".repeat(80_000)} end-marker`), stopReason: "stop" as const };
+    const { runtime, store, faux } = await setup([(context) => {
+      const input = context.messages.at(-1);
+      if (input?.role === "user") summaryInput = typeof input.content === "string" ? input.content : JSON.stringify(input.content);
+      return fauxAssistantMessage("summary");
+    }, fauxAssistantMessage("answer")], 10_000, { initialMessages: [historical] });
+    try {
+      await runtime.prompt("continue");
+      expect(summaryInput).toContain("start-marker");
+      expect(summaryInput).toContain("end-marker");
+      expect(summaryInput.length).toBeLessThan(32_000);
+      expect(faux.state.callCount).toBe(2);
+      expect(runtime.getError()).toBeUndefined();
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("rejects an absent selected Skill before publishing an invocation or dispatching", async () => {
+    const { faux, runtime, store, run } = await setup([fauxAssistantMessage("unscoped execution")]);
+    try {
+      const early = runtime.steer("startup control");
+      await runtime.invokeSkill("missing-skill", "run the selected procedure");
+      expect(runtime.getError()).toContain("missing-skill");
+      await expect(early).resolves.toBe("settled");
+      expect(faux.state.callCount).toBe(0);
+      expect(store.listEvents(run.id).some((event) => event.type === "skill.invoked")).toBe(false);
+    } finally { await runtime.dispose(); store.close(); }
   });
 
   it("does not retry before a provider window that exceeds the Attempt watchdog budget", async () => {
@@ -366,8 +494,13 @@ describe("Pi AgentHarness integration", () => {
     ], 10_000, { runTimeoutMs: 1_200, runHardTimeoutMs: 10_000 });
     await runtime.prompt("defer an oversized provider window");
     expect(faux.state.callCount).toBe(1);
-    expect(runtime.getProviderFailure()).toEqual({ kind: "rate_limit", retryable: true, retryAfterMs: 5_000 });
+    expect(runtime.getProviderFailure()).toMatchObject({ kind: "rate_limit", retryable: true });
+    expect(runtime.getProviderFailure()!.retryAfterMs).toBeGreaterThan(4_000);
+    expect(runtime.getProviderFailure()!.retryAfterMs).toBeLessThanOrEqual(5_000);
     expect(store.listEvents(run.id).some((event) => event.type === "provider.retry")).toBe(false);
+    const afterDeadline = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6_000);
+    try { expect(runtime.getProviderFailure()?.retryAfterMs).toBe(0); }
+    finally { afterDeadline.mockRestore(); }
     await runtime.dispose();
     store.close();
   });
@@ -386,7 +519,7 @@ describe("Pi AgentHarness integration", () => {
     expect(Date.now() - startedAt).toBeLessThan(500);
     expect(faux.state.callCount).toBe(1);
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: "provider.retry.completed", data: expect.objectContaining({ success: false, finalError: "Retry cancelled" }) }),
+      expect.objectContaining({ type: "runtime.settled" }),
     ]));
     await runtime.dispose();
     store.close();
@@ -396,13 +529,14 @@ describe("Pi AgentHarness integration", () => {
     let retryContext: Context | undefined;
     const { faux, store, run, runtime, eventProbe } = await setup([
       fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 Service unavailable" }),
+      fauxAssistantMessage("retry recovered"),
       (context) => { retryContext = context; return fauxAssistantMessage("steered retry recovered"); },
     ]);
     const prompt = runtime.prompt("retry then steer");
     await eventProbe.waitFor("provider.retry");
     await expect(runtime.steer("new direction during backoff")).resolves.toBe("accepted");
     await prompt;
-    expect(faux.state.callCount).toBe(2);
+    expect(faux.state.callCount).toBe(3);
     expect(JSON.stringify(retryContext?.messages)).toContain("new direction during backoff");
     expect(store.listTranscript(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ role: "user", content: [{ type: "text", text: "new direction during backoff" }] }),
@@ -437,7 +571,7 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("uses the SDK steering queue while a response is streaming", async () => {
+  it("delivers steering queued while a response is streaming", async () => {
     const { store, run, runtime, eventProbe } = await setup([fauxAssistantMessage("a long streaming answer"), fauxAssistantMessage("steered result")], 10);
     const prompt = runtime.prompt("start");
     await eventProbe.waitFor("message.started");
@@ -449,7 +583,7 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("uses Pi clearQueue when aborting and audits discarded pending input", async () => {
+  it("clears and audits pending input on abort", async () => {
     const { store, run, runtime, eventProbe } = await setup([fauxAssistantMessage("a long streaming answer"), fauxAssistantMessage("must not run")], 10);
     const prompt = runtime.prompt("start");
     await eventProbe.waitFor("message.started");
@@ -463,17 +597,19 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("rejects steer and follow-up after Pi has settled instead of orphaning queue messages", async () => {
-    const { store, run, runtime } = await setup([fauxAssistantMessage("settled")]);
+  it("rejects new input after the Attempt has settled", async () => {
+    const { faux, store, run, runtime } = await setup([fauxAssistantMessage("settled")]);
     await runtime.prompt("start");
     await expect(runtime.steer("too late")).resolves.toBe("settled");
     await expect(runtime.followUp("also too late")).resolves.toBe("settled");
+    await expect(runtime.prompt("reopen this Attempt")).rejects.toThrow("settled");
+    expect(faux.state.callCount).toBe(1);
     expect(store.listEvents(run.id).filter((event) => event.type === "runtime.queue")).toHaveLength(0);
     await runtime.dispose();
     store.close();
   });
 
-  it("uses the SDK follow-up queue after the active response settles", async () => {
+  it("delivers queued follow-up after the active response settles", async () => {
     const { store, run, runtime, eventProbe } = await setup([fauxAssistantMessage("active response"), fauxAssistantMessage("follow-up result")], 10);
     const prompt = runtime.prompt("start");
     await eventProbe.waitFor("message.started");
@@ -583,6 +719,10 @@ describe("Pi AgentHarness integration", () => {
 
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "tool.guard.blocked", data: expect.objectContaining({ reason: "Hard approval requested" }) }),
+      expect.objectContaining({ type: "tool.completed", data: expect.objectContaining({ isError: true, error: expect.objectContaining({ code: "NOT_AUTHORIZED" }) }) }),
+    ]));
+    expect(store.listTranscript(run.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: "toolResult", toolCallId: "approval-read", isError: true, error: expect.objectContaining({ code: "NOT_AUTHORIZED" }) }),
     ]));
     expect(runtime.getMessages()).not.toEqual(expect.arrayContaining([
       expect.objectContaining({ role: "assistant", content: [{ type: "text", text: "must not continue before approval" }] }),
@@ -598,19 +738,28 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("does not execute tool calls from token-truncated assistant output", async () => {
+  it.each([false, true])("does not execute token-truncated tool calls (output cap reached: %s)", async (capReached) => {
     const path = `.tagent/tmp/truncated-${Date.now()}.txt`;
     const { store, run, runtime } = await setup([
-      fauxAssistantMessage([{ type: "toolCall", id: "truncated-write", name: "write", arguments: { path, content: "unsafe" } }], { stopReason: "length" }),
-      fauxAssistantMessage("summary without the truncated tool call"),
+      fauxAssistantMessage([
+        { type: "text", text: capReached ? "x".repeat(8_000) : "" },
+        { type: "toolCall", id: "truncated-write", name: "write", arguments: { path, content: "unsafe" } },
+      ], { stopReason: "length" }),
+      ...(capReached ? [] : [fauxAssistantMessage("summary without the truncated tool call")]),
       fauxAssistantMessage("reissued safely without the truncated write"),
     ]);
     await runtime.prompt("truncate");
     expect(existsSync(path)).toBe(false);
-    expect(store.listTranscript(run.id).some((message) => message.role === "toolResult" && message.toolCallId === "truncated-write")).toBe(false);
-    expect(JSON.stringify(store.listTranscript(run.id))).not.toContain("unsafe");
-    expect(store.listEvents(run.id).filter((event) => event.type === "context.compaction.started" && event.data.reason === "overflow")).toHaveLength(1);
+    const rejected = store.listTranscript(run.id).find((message) => message.role === "toolResult" && message.toolCallId === "truncated-write");
+    if (capReached) {
+      expect(rejected).toMatchObject({ role: "toolResult", isError: true, content: [{ type: "text", text: expect.stringContaining("was not executed") }] });
+    } else {
+      expect(rejected).toBeUndefined();
+      expect(JSON.stringify(store.listTranscript(run.id))).not.toContain("unsafe");
+    }
+    expect(store.listEvents(run.id).filter((event) => event.type === "context.compaction.started" && event.data.reason === "overflow")).toHaveLength(capReached ? 0 : 1);
     expect(store.listOperations(run.id)).toHaveLength(0);
+    expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "reissued safely without the truncated write" }] });
     await runtime.dispose();
     store.close();
   });
@@ -637,14 +786,75 @@ describe("Pi AgentHarness integration", () => {
     }
   });
 
+  it("persists each sequential tool result before the next call can close the Attempt fence", async () => {
+    const faux = fauxProvider();
+    faux.setResponses([fauxAssistantMessage([
+      { type: "toolCall", id: "first-read", name: "read", arguments: { path: "README.md" } },
+      { type: "toolCall", id: "pause", name: "write", arguments: { path: "unused", content: "unused" } },
+    ], { stopReason: "toolUse" })]);
+    const store = new Store(":memory:");
+    const run = store.createRun(store.createSession().id, "tool batch interrupted by approval");
+    const spec = runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Tools", model: faux.getModel(), models: fauxModels(faux) });
+    let current = true;
+    const runtime = new PiRuntime({ ...spec, eventSink: {
+      ...spec.eventSink, isRunning: () => current,
+      appendTranscript: (message) => current ? spec.eventSink.appendTranscript(message) : undefined,
+      beforeToolCall(input) {
+        if (input.toolCallId !== "pause") return spec.eventSink.beforeToolCall(input);
+        current = false;
+        return { blocked: true, reason: "waiting for approval" };
+      },
+    } });
+    try {
+      await runtime.prompt("read then request approval");
+      expect(store.listTranscript(run.id)).toContainEqual(expect.objectContaining({ role: "toolResult", toolCallId: "first-read", isError: false }));
+      expect(faux.state.callCount).toBe(1);
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("rejects duplicate call IDs before dispatching any tool in a parallel batch", async () => {
+    const { runtime, store, run } = await setup([fauxAssistantMessage([
+      { type: "toolCall", id: "repeated", name: "read", arguments: { path: "README.md" } },
+      { type: "toolCall", id: "repeated", name: "read", arguments: { path: "AGENTS.md" } },
+    ], { stopReason: "toolUse" })]);
+    try {
+      await runtime.prompt("read two files");
+      expect(runtime.getError()).toMatch(/duplicate tool call/i);
+      expect(store.listEvents(run.id).some((event) => event.type === "tool.started")).toBe(false);
+      expect(store.getRun(run.id)!.usage.totalTokens).toBeGreaterThan(0);
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
+  it("stops after a Core tool settlement failure without reporting or executing the effect twice", async () => {
+    const faux = fauxProvider();
+    faux.setResponses([
+      fauxAssistantMessage([{ type: "toolCall", name: "read", id: "read", arguments: { path: "README.md" } }], { stopReason: "toolUse" }),
+      fauxAssistantMessage("must not continue"),
+    ]);
+    const store = new Store(":memory:");
+    const run = store.createRun(store.createSession().id, "settlement failure");
+    const spec = runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Tools", model: faux.getModel(), models: fauxModels(faux) });
+    let settlements = 0;
+    const runtime = new PiRuntime({ ...spec, eventSink: { ...spec.eventSink, afterToolCall() {
+      if (++settlements === 1) throw new Error("Core tool settlement failed");
+    } } });
+    try {
+      await runtime.prompt("read");
+      expect(settlements).toBe(1);
+      expect(faux.state.callCount).toBe(1);
+      expect(runtime.getError()).toContain("Core tool settlement failed");
+    } finally { await runtime.dispose(); store.close(); }
+  });
+
 
   it("aborts an active turn, compacts, and resumes for manual compaction", async () => {
     const faux = fauxProvider({ models: [{ id: "faux-manual-compact", contextWindow: 32_000, maxTokens: 2_000 }], tokensPerSecond: 10 });
-    faux.setResponses([
-      fauxAssistantMessage("active answer that will be interrupted"),
-      fauxAssistantMessage("manual compaction summary"),
-      fauxAssistantMessage("continued after manual compaction"),
-    ]);
+    const observed: Context[] = [];
+    faux.setResponses(Array.from({ length: 8 }, () => (context: Context) => {
+      if (!getCurrentTools(context.messages).length) return fauxAssistantMessage("manual compaction summary");
+      observed.push(context);
+      return fauxAssistantMessage("continued after manual compaction");
+    }));
     const store = new Store(":memory:");
     const session = store.createSession();
     const run = store.createRun(session.id, "manual compaction");
@@ -652,9 +862,19 @@ describe("Pi AgentHarness integration", () => {
     const runtime = new PiRuntime(runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Controlled prompt", model: faux.getModel(), models: fauxModels(faux), initialMessages: [], providerMaxRetries: 0 }, eventProbe.observe));
     const prompt = runtime.prompt("start long work");
     await eventProbe.waitFor("message.started");
-    await runtime.compact("Preserve unresolved work and completed side effects.");
+    await runtime.steer("retained steer");
+    await runtime.followUp("retained follow-up");
+    const compacting = runtime.compact("Preserve unresolved work and completed side effects.");
+    const queued = runtime.followUp("input accepted during compaction");
+    await compacting;
+    expect(await queued).toBe("accepted");
     await prompt;
     expect(runtime.getError()).toBeUndefined();
+    const controls = store.listTranscript(run.id).filter((message) => message.role === "user").map((message) => JSON.stringify(message.content));
+    for (const text of ["retained steer", "retained follow-up", "input accepted during compaction"]) {
+      expect(controls.filter((content) => content.includes(text))).toHaveLength(1);
+      expect(JSON.stringify(observed.at(-1))).toContain(text);
+    }
     expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "continued after manual compaction" }] });
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "context.compaction.started", data: expect.objectContaining({ reason: "manual" }) }),
@@ -680,7 +900,6 @@ describe("Pi AgentHarness integration", () => {
     expect(faux.state.callCount).toBe(3);
     expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "continued after retry compaction" }] });
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: "provider.retry.completed", data: expect.objectContaining({ success: false, finalError: "Retry superseded by manual compaction" }) }),
       expect.objectContaining({ type: "context.compaction.completed", data: expect.objectContaining({ reason: "manual", aborted: false }) }),
     ]));
     await runtime.dispose();
@@ -754,9 +973,9 @@ describe("Pi AgentHarness integration", () => {
 
   it("compacts before a new turn when restored history already crosses the threshold", async () => {
     const faux = fauxProvider({ models: [{ id: "faux-precompact", contextWindow: 100_000, maxTokens: 2_000 }] });
-    const historical = fauxAssistantMessage("large restored response".repeat(12_000));
+    const historical = { ...fauxAssistantMessage("large restored response".repeat(12_000)), stopReason: "stop" as const };
     historical.usage = { ...historical.usage, input: 60_000, output: 30_000, totalTokens: 90_000 };
-    faux.setResponses([fauxAssistantMessage("restored summary"), fauxAssistantMessage("answer after pre-compaction")]);
+    faux.setResponses(Array.from({ length: 5 }, () => (context: Context) => fauxAssistantMessage(getCurrentTools(context.messages).length ? "answer after pre-compaction" : "restored summary")));
     const store = new Store(":memory:");
     const session = store.createSession();
     const run = store.createRun(session.id, "pre-turn compaction");
@@ -766,7 +985,7 @@ describe("Pi AgentHarness integration", () => {
     }));
     await runtime.prompt("continue after restore");
     expect(faux.state.callCount).toBe(2);
-    expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "answer after pre-compaction" }] });
+    expect(runtime.getMessages().filter((message) => message.role === "assistant").at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "answer after pre-compaction" }] });
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "context.compaction.started", data: expect.objectContaining({ reason: "threshold" }) }),
     ]));
@@ -778,13 +997,12 @@ describe("Pi AgentHarness integration", () => {
     const observed: Context[] = [];
     const marker = "next-prompt-budget-marker";
     const faux = fauxProvider({ models: [{ id: "faux-next-prompt-budget", contextWindow: 80_000, maxTokens: 2_000 }] });
-    const oldLarge = fauxAssistantMessage("old history ".repeat(10_000));
-    const recent = fauxAssistantMessage("recent checkpoint");
-    faux.setResponses([
-      (context) => { observed.push(context); return fauxAssistantMessage("summary before the next prompt", { timestamp: Date.now() + 1 }); },
-      (context) => { observed.push(context); return fauxAssistantMessage("answer after prompt-aware compaction", { timestamp: Date.now() + 1 }); },
-      (context) => { observed.push(context); return fauxAssistantMessage("summary after the completed prompt", { timestamp: Date.now() + 1 }); },
-    ]);
+    const oldLarge = { ...fauxAssistantMessage("old history ".repeat(10_000)), stopReason: "stop" as const };
+    const recent = { ...fauxAssistantMessage("recent checkpoint"), stopReason: "stop" as const };
+    faux.setResponses(Array.from({ length: 5 }, () => (context: Context) => {
+      observed.push(context);
+      return fauxAssistantMessage(getCurrentTools(context.messages).length ? "answer after prompt-aware compaction" : "summary before the next prompt");
+    }));
     const store = new Store(":memory:");
     const run = store.createRun(store.createSession().id, "next prompt budget");
     const runtime = new PiRuntime(runtimeSpec(store, run, {
@@ -795,8 +1013,9 @@ describe("Pi AgentHarness integration", () => {
       ],
     }));
     await runtime.prompt(`${marker} ${"x".repeat(80_000)}`);
-    expect(faux.state.callCount).toBe(3);
-    expect(JSON.stringify(observed[0]?.messages)).not.toContain(marker);
+    expect(faux.state.callCount).toBe(2);
+    expect(getCurrentTools(observed[0].messages).length).toBe(0);
+    expect(getCurrentTools(observed[1].messages).length).toBeGreaterThan(0);
     expect(JSON.stringify(observed[1]?.messages)).toContain(marker);
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "context.compaction.started", data: expect.objectContaining({ reason: "threshold" }) }),
@@ -809,15 +1028,19 @@ describe("Pi AgentHarness integration", () => {
     const bigResult = "tool-result-boundary:" + "z".repeat(120_000);
     const actualRequests: Context[] = [];
     const compactionRequests: Context[] = [];
-    const faux = fauxProvider({ models: [{ id: "faux-tool-result-budget", contextWindow: 120_000, maxTokens: 2_000 }] });
-    const historical = fauxAssistantMessage("old context ".repeat(10_000));
-    const recent = fauxAssistantMessage("recent context");
-    faux.setResponses([
-      (context) => { actualRequests.push(context); return fauxAssistantMessage([{ type: "toolCall", id: "big-result", name: "big_result", arguments: {} }], { stopReason: "toolUse" }); },
-      (context) => { compactionRequests.push(context); return fauxAssistantMessage("history summary after complete tool output"); },
-      (context) => { actualRequests.push(context); return fauxAssistantMessage("continued after tool-result compaction"); },
-      (context) => { compactionRequests.push(context); return fauxAssistantMessage("current-turn prefix summary"); },
-    ]);
+    const faux = fauxProvider({ models: [{ id: "faux-tool-result-budget", contextWindow: 90_000, maxTokens: 2_000 }] });
+    const historical = { ...fauxAssistantMessage("old context ".repeat(10_000)), stopReason: "stop" as const };
+    const recent = { ...fauxAssistantMessage("recent context"), stopReason: "stop" as const };
+    faux.setResponses(Array.from({ length: 8 }, () => (context: Context) => {
+      if (!getCurrentTools(context.messages).length) {
+        compactionRequests.push(context);
+        return fauxAssistantMessage("history and turn prefix summary");
+      }
+      actualRequests.push(context);
+      return actualRequests.length === 1
+        ? fauxAssistantMessage([{ type: "toolCall", id: "big-result", name: "big_result", arguments: {} }], { stopReason: "toolUse" })
+        : fauxAssistantMessage("continued after tool-result compaction");
+    }));
     const store = new Store(":memory:");
     const run = store.createRun(store.createSession().id, "tool result budget");
     const spec = runtimeSpec(store, run, {
@@ -849,9 +1072,9 @@ describe("Pi AgentHarness integration", () => {
       },
     });
     await runtime.prompt("produce the large result and continue");
-    expect(faux.state.callCount).toBe(4);
+    expect(faux.state.callCount).toBe(3);
     expect(actualRequests).toHaveLength(2);
-    expect(compactionRequests).toHaveLength(2);
+    expect(compactionRequests).toHaveLength(1);
     expect(JSON.stringify(actualRequests[1]?.messages)).toContain(bigResult);
     const transcriptResult = store.listTranscript(run.id).find((message) => message.role === "toolResult" && message.toolCallId === "big-result");
     expect(transcriptResult).toMatchObject({ role: "toolResult", content: [{ type: "text", text: bigResult }] });
@@ -862,7 +1085,7 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("continues the completed turn when automatic threshold compaction fails", async () => {
+  it("fails the Attempt when automatic threshold compaction fails", async () => {
     const faux = fauxProvider({
       models: [{ id: "faux-compact-failure", contextWindow: 50_000, maxTokens: 2_000 }],
       tokenSize: { min: 20_000, max: 20_000 },
@@ -877,21 +1100,24 @@ describe("Pi AgentHarness integration", () => {
     expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: expect.stringContaining("completed despite compaction failure") }] });
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "context.compaction.completed", data: expect.objectContaining({ reason: "threshold", error: expect.any(String) }) }),
-      expect.objectContaining({ type: "message.completed", data: expect.objectContaining({ content: expect.stringContaining("completed despite compaction failure") }) }),
     ]));
+    expect(store.listEvents(run.id).filter((event) => event.type === "message.completed")).toEqual([]);
+    expect(runtime.getError()).toContain("summary unavailable");
     await runtime.dispose();
     store.close();
   });
 
   it("compacts and retries once after a provider context overflow", async () => {
     const faux = fauxProvider({ models: [{ id: "faux-overflow", contextWindow: 100_000, maxTokens: 2_000 }] });
-    const historical = fauxAssistantMessage("historical response".repeat(12_000));
+    const historical = { ...fauxAssistantMessage("historical response".repeat(12_000)), stopReason: "stop" as const };
     historical.usage = { ...historical.usage, input: 20_000, output: 10_000, totalTokens: 30_000 };
-    faux.setResponses([
-      fauxAssistantMessage([], { stopReason: "error", errorMessage: "Your input exceeds the context window of this model" }),
-      fauxAssistantMessage("overflow summary"),
-      fauxAssistantMessage("recovered after compaction"),
-    ]);
+    let generations = 0;
+    faux.setResponses(Array.from({ length: 6 }, () => (context: Context) => {
+      if (!getCurrentTools(context.messages).length) return fauxAssistantMessage("overflow summary");
+      return ++generations === 1
+        ? fauxAssistantMessage([], { stopReason: "error", errorMessage: "Your input exceeds the context window of this model" })
+        : fauxAssistantMessage("recovered after compaction");
+    }));
     const store = new Store(":memory:");
     const session = store.createSession();
     const run = store.createRun(session.id, "overflow recovery");
@@ -900,11 +1126,12 @@ describe("Pi AgentHarness integration", () => {
       initialMessages: [{ role: "user", content: "historical request", timestamp: 1 }, historical],
     }));
     await runtime.prompt("continue");
-    expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "recovered after compaction" }] });
+    expect(runtime.getMessages().filter((message) => message.role === "assistant").at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "recovered after compaction" }] });
     expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "context.compaction.started", data: expect.objectContaining({ reason: "overflow" }) }),
       expect.objectContaining({ type: "context.compaction.completed", data: expect.objectContaining({ reason: "overflow", willRetry: true }) }),
     ]));
+    expect(generations).toBe(2);
     expect(faux.state.callCount).toBe(3);
     expect(runtime.getMessages().some((message) => message.role === "assistant" && message.stopReason === "error")).toBe(false);
     expect(JSON.stringify(store.listTranscript(run.id))).not.toContain("TAgent internal continuation");
@@ -948,12 +1175,12 @@ describe("Pi AgentHarness integration", () => {
     store.close();
   });
 
-  it("keeps a successful answer when reported input usage triggers overflow compaction", async () => {
+  it("excludes the normalized overflow response and delivers only the recovered answer", async () => {
     let callCount = 0;
     const server = createServer((_request, response) => {
       callCount += 1;
       response.writeHead(200, { "content-type": "text/event-stream" });
-      const content = callCount === 1 ? "successful oversized answer" : "overflow summary";
+      const content = callCount === 1 ? "successful oversized answer" : callCount === 2 ? "overflow summary" : "recovered answer";
       const promptTokens = callCount === 1 ? 33_000 : 100;
       response.end([
         `data: {"id":"chatcmpl-overflow","object":"chat.completion.chunk","created":1,"model":"overflow-model","choices":[{"index":0,"delta":{"role":"assistant","content":${JSON.stringify(content)}},"finish_reason":null}]}`,
@@ -976,13 +1203,15 @@ describe("Pi AgentHarness integration", () => {
     const runtime = new PiRuntime(runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Controlled prompt", model, credential: testCredential("test-runtime-key"), initialMessages: [], providerMaxRetries: 0, providerTimeoutMs: 1_000 }));
     try {
       await runtime.prompt("return the successful oversized accounting answer");
-      expect(callCount).toBe(2);
+      expect(callCount).toBe(3);
+      expect(store.getRun(run.id)?.usage.totalTokens).toBe(33_206);
       expect(runtime.getError()).toBeUndefined();
+      expect(JSON.stringify(store.listTranscript(run.id))).not.toContain("successful oversized answer");
       expect(runtime.getMessages()).toEqual(expect.arrayContaining([
-        expect.objectContaining({ role: "assistant", content: [{ type: "text", text: "successful oversized answer" }] }),
+        expect.objectContaining({ role: "assistant", content: [{ type: "text", text: "recovered answer" }] }),
       ]));
       expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
-        expect.objectContaining({ type: "context.compaction.completed", data: expect.objectContaining({ reason: "overflow", willRetry: false }) }),
+        expect.objectContaining({ type: "context.compaction.completed", data: expect.objectContaining({ reason: "overflow", willRetry: true }) }),
       ]));
     } finally {
       await runtime.dispose();
@@ -991,7 +1220,7 @@ describe("Pi AgentHarness integration", () => {
     }
   });
 
-  it("keeps typed final provider failure audit after SDK retries are exhausted", async () => {
+  it("keeps typed final provider failure audit after bounded retries are exhausted", async () => {
     const { store, run, runtime } = await setup([fauxAssistantMessage([], { stopReason: "error", errorMessage: "401 Unauthorized" })]);
     await runtime.prompt("fail");
     expect(store.listEvents(run.id).filter((event) => event.type === "provider.failure")).toEqual(expect.arrayContaining([expect.objectContaining({ data: expect.objectContaining({ retryable: false }) })]));
@@ -1106,7 +1335,7 @@ describe("Pi AgentHarness integration", () => {
     }
   });
 
-  it("aborts before network dispatch when durable request verification mismatches", async () => {
+  it.each(["assistant", "summary"])("aborts before %s dispatch when durable model verification mismatches", async (phase) => {
     let requestCount = 0;
     const server = createServer((_request, response) => { requestCount += 1; response.end(); });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1119,7 +1348,7 @@ describe("Pi AgentHarness integration", () => {
       record: (envelope) => persisted.record(envelope),
       get: (id) => {
         const value = persisted.get(id);
-        return value ? { ...value, envelopeHash: "0".repeat(64) } : undefined;
+        return value ? { ...value, model: { ...value.model, id: "tampered-model" } } : undefined;
       },
       listForAttempt: (attemptId) => persisted.listForAttempt(attemptId),
     };
@@ -1129,12 +1358,14 @@ describe("Pi AgentHarness integration", () => {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32_000, maxTokens: 2_000,
     };
     const runtime = new PiRuntime({
-      ...runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Mismatch", model, credential: testCredential("test-runtime-key"), initialMessages: [], providerMaxRetries: 0 }),
+      ...runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Mismatch", model, credential: testCredential("test-runtime-key"),
+        initialMessages: phase === "summary" ? [{ role: "user", content: "old context ".repeat(12_000), timestamp: 1 }] : [], providerMaxRetries: 0 }),
       requestEnvelopes: tamperingRepository,
     });
     try {
       await runtime.prompt("must not send");
       expect(requestCount).toBe(0);
+      if (phase === "summary") expect(store.listEvents(run.id).some((event) => event.type === "context.compaction.started")).toBe(true);
       expect(runtime.getError()).toContain("does not match durable envelope");
     } finally {
       await runtime.dispose();
@@ -1176,7 +1407,7 @@ describe("Pi AgentHarness integration", () => {
     };
     const runtime = new PiRuntime(runtimeSpec(store, run, {
       workspace: process.cwd(), systemPrompt: "Controlled prompt", model, credential: testCredential("test-runtime-key"), providerMaxRetries: 0,
-      initialMessages: [{ role: "user", content: "historical request", timestamp: 1 }, fauxAssistantMessage("historical answer")],
+      initialMessages: [{ role: "user", content: "historical request", timestamp: 1 }, { ...fauxAssistantMessage("historical answer"), stopReason: "stop" }],
     }));
     try {
       await runtime.prompt("continue");
@@ -1352,7 +1583,7 @@ describe("Pi AgentHarness integration", () => {
       baseUrl: `http://127.0.0.1:${address.port}/v1`, reasoning: false, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 2_000,
     };
-    const historical = fauxAssistantMessage("historical response".repeat(12_000));
+    const historical = { ...fauxAssistantMessage("historical response".repeat(12_000)), stopReason: "stop" as const };
     historical.usage = { ...historical.usage, input: 20_000, output: 10_000, totalTokens: 30_000 };
     const runtime = new PiRuntime(runtimeSpec(store, run, {
       workspace: process.cwd(), systemPrompt: "Controlled prompt", model, credential: testCredential("test-runtime-key"), providerTimeoutMs: 5_000, providerMaxRetries: 0,
@@ -1388,8 +1619,8 @@ describe("Pi AgentHarness integration", () => {
     expect(store.listEvents(run.id).some((event) => event.type === "provider.fallback")).toBe(false);
     await runtime.dispose(); store.close();
   });
-  it("switches to the next configured model after a rate-limit failure", async () => {
-    const faux = fauxProvider({ models: [{ id: "primary", contextWindow: 32_000, maxTokens: 2_000 }, { id: "fallback", contextWindow: 32_000, maxTokens: 2_000 }] });
+  it.each([32_000, 2_000])("validates the fallback context window after a rate-limit failure (%i tokens)", async (contextWindow) => {
+    const faux = fauxProvider({ models: [{ id: "primary", contextWindow: 32_000, maxTokens: 2_000 }, { id: "fallback", contextWindow, maxTokens: 2_000 }] });
     faux.setResponses([
       fauxAssistantMessage([], { stopReason: "error", errorMessage: "429 rate limit exceeded" }),
       fauxAssistantMessage("fallback recovered"),
@@ -1397,11 +1628,52 @@ describe("Pi AgentHarness integration", () => {
     const store = new Store(":memory:"); const session = store.createSession(); const run = store.createRun(session.id, "fallback");
     const runtime = new PiRuntime(runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Controlled prompt", model: faux.getModel("primary")!, fallbackModels: [faux.getModel("fallback")!], models: fauxModels(faux), providerMaxRetries: 0 }));
     await runtime.prompt("hello");
-    expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", model: "fallback", content: [{ type: "text", text: "fallback recovered" }] });
-    expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([expect.objectContaining({ type: "provider.fallback", data: expect.objectContaining({ previousModel: "primary", model: "fallback" }) })]));
+    if (contextWindow > 2_000) {
+      expect(runtime.getMessages().at(-1)).toMatchObject({ role: "assistant", model: "fallback", content: [{ type: "text", text: "fallback recovered" }] });
+      expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([expect.objectContaining({ type: "provider.fallback", data: expect.objectContaining({ previousModel: "primary", model: "fallback" }) })]));
+    } else {
+      expect(faux.state.callCount).toBe(1);
+      expect(runtime.getError()).toContain("Fixed Core context and output reserve exceed");
+      expect(runtime.getProviderFailure()).toBeUndefined();
+      expect(store.listEvents(run.id)).not.toContainEqual(expect.objectContaining({ type: "message.completed" }));
+    }
     expect(runtime.getMessages().some((message) => message.role === "assistant" && message.stopReason === "error")).toBe(false);
     expect(JSON.stringify(store.listTranscript(run.id))).not.toContain("TAgent internal continuation");
     await runtime.dispose(); store.close();
+  });
+
+  it.each([
+    { error: "model_cooldown", header: undefined, expectedCalls: 2 },
+    { error: "model_cooldown", header: "5", expectedCalls: 1 },
+    { error: "insufficient_quota", header: "5", expectedCalls: 1 },
+  ])("applies the right recovery scope for $error (Retry-After: $header)", async ({ error, header, expectedCalls }) => {
+    const store = new Store(":memory:");
+    const run = store.createRun(store.createSession().id, "sibling model fallback");
+    const model = testModel({ id: "primary" });
+    const request = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ error: { message: error, code: error } }, {
+        status: 429, headers: header ? { "retry-after": header } : {},
+      }))
+      .mockImplementation(async () => modelResponse("sibling available"));
+    const runtime = new PiRuntime(runtimeSpec(store, run, { workspace: process.cwd(), systemPrompt: "Test",
+      model, fallbackModels: [{ ...model, id: "sibling" }], credential: testCredential("test-key"),
+      providerMaxRetries: 1, runTimeoutMs: 1_000,
+    }));
+    try {
+      await runtime.prompt("continue");
+      expect(request).toHaveBeenCalledTimes(expectedCalls);
+      if (expectedCalls === 2) {
+        expect(JSON.parse(String(request.mock.calls[1][1]?.body)).model).toBe("sibling");
+        expect(runtime.getError()).toBeUndefined();
+      } else if (error === "insufficient_quota") {
+        expect(runtime.getProviderFailure()).toEqual({ kind: "rate_limit", retryable: false });
+        expect(store.listEvents(run.id).some((event) => event.type === "provider.fallback")).toBe(false);
+      } else {
+        const remaining = runtime.getProviderFailure()?.retryAfterMs;
+        expect(remaining).toBeGreaterThan(0);
+        expect(remaining).toBeLessThanOrEqual(5_000);
+      }
+    } finally { request.mockRestore(); await runtime.dispose(); store.close(); }
   });
 
   it("builds reproducible seeded wire-fault scripts", () => {
@@ -1436,10 +1708,15 @@ describe("Pi AgentHarness integration", () => {
       await runtime.prompt("respect the provider window");
       expect(wire.requests).toHaveLength(2);
       expect(wire.requests[1].receivedAt - wire.requests[0].receivedAt).toBeGreaterThanOrEqual(1_150);
-      expect(store.listEvents(run.id)).toEqual(expect.arrayContaining([
-        expect.objectContaining({ type: "provider.failure", data: expect.objectContaining({ kind: "rate_limit", retryAfterMs: 1_200 }) }),
-        expect.objectContaining({ type: "provider.retry", data: expect.objectContaining({ delayMs: 1_200 }) }),
-      ]));
+      const events = store.listEvents(run.id);
+      const failure = events.find((event) => event.type === "provider.failure");
+      const retry = events.find((event) => event.type === "provider.retry");
+      expect(failure?.data.kind).toBe("rate_limit");
+      // Events report the remaining absolute cooldown, after event persistence.
+      expect(failure?.data.retryAfterMs).toBeGreaterThan(0);
+      expect(failure?.data.retryAfterMs).toBeLessThanOrEqual(1_200);
+      expect(retry?.data.delayMs).toBeGreaterThan(0);
+      expect(retry?.data.delayMs).toBeLessThanOrEqual(1_200);
       expect(runtime.getMessages().at(-1)).toMatchObject({
         role: "assistant", content: [{ type: "text", text: "rate limit recovered" }],
       });
@@ -1450,13 +1727,35 @@ describe("Pi AgentHarness integration", () => {
     }
   });
 
+  it("preserves the absolute Retry-After deadline when a summary retry cannot fit", async () => {
+    const wire = new WireFaultServer([{ kind: "rate_limit", retryAfterSeconds: 5 }, { kind: "success", content: "must not dispatch" }]);
+    const baseUrl = await wire.start();
+    const store = new Store(":memory:");
+    const run = store.createRun(store.createSession().id, "summary cooldown");
+    const runtime = new PiRuntime(runtimeSpec(store, run, {
+      workspace: process.cwd(), systemPrompt: "Controlled prompt",
+      model: { id: "summary", api: "openai-completions", provider: "test", baseUrl, contextWindow: 32_000, maxTokens: 2_000 },
+      credential: testCredential("test-key"), providerMaxRetries: 1, runTimeoutMs: 1_200,
+      initialMessages: [{ role: "user", content: "historical material ".repeat(12_000), timestamp: 1 }],
+    }));
+    try {
+      await runtime.prompt("continue");
+      expect(wire.requests).toHaveLength(1);
+      expect(runtime.getProviderFailure()).toMatchObject({ kind: "rate_limit", retryable: true });
+      const remaining = runtime.getProviderFailure()!.retryAfterMs!;
+      expect(remaining).toBeGreaterThan(2_000);
+      expect(remaining).toBeLessThanOrEqual(5_000);
+      expect(store.listEvents(run.id).filter((event) => event.type === "message.completed")).toHaveLength(0);
+    } finally { await runtime.dispose(); store.close(); await wire.close(); }
+  });
+
   it.each([
     ["socket reset before headers", { kind: "reset_before_headers" }],
     ["partial SSE reset", { kind: "partial_sse_reset", content: "poison-partial-output" }],
     ["clean EOF without DONE", { kind: "clean_eof_without_done", content: "poison-incomplete-output" }],
     ["malformed SSE", { kind: "malformed_sse" }],
     ["empty completion", { kind: "empty_completion" }],
-  ] satisfies Array<[string, WireFaultStep]>)("retries and isolates %s with byte-identical provider payloads", async (_label, fault) => {
+  ] satisfies Array<[string, WireFaultStep]>)("uses native retry classification and isolates %s", async (_label, fault) => {
     const wire = new WireFaultServer([fault, { kind: "success", content: "wire retry recovered" }]);
     const baseUrl = await wire.start();
     const store = new Store(":memory:");
@@ -1473,6 +1772,12 @@ describe("Pi AgentHarness integration", () => {
     }));
     try {
       await runtime.prompt("retry this exact request");
+      if (fault.kind === "malformed_sse") {
+        expect(wire.requests).toHaveLength(1);
+        expect(runtime.getError()).toBeTruthy();
+        expect(store.listEvents(run.id).filter((event) => event.type === "message.completed")).toEqual([]);
+        return;
+      }
       expect(wire.requests).toHaveLength(2);
       expect(canonicalRequestJson(wire.requests[0].json)).toBe(canonicalRequestJson(wire.requests[1].json));
       expect(requestHash(wire.requests[0].json)).toBe(requestHash(wire.requests[1].json));

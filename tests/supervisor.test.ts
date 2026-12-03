@@ -1,3 +1,4 @@
+import { testModel, modelResponse, requestText } from "./support/model-response.js";
 import { describe, expect, it, vi } from "vitest";
 import { performance } from "node:perf_hooks";
 import { Store } from "@tagent/persistence-sqlite/store";
@@ -273,13 +274,13 @@ describe("TaskRunSupervisor LLM audit", () => {
     let prompt = "";
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
-      prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[0].content;
+      prompt = requestText(init?.body);
       const content = { delivery: { complete: true, relevant: true, contradictory: false, reason: "The translation preserves the greeting." }, criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: [], reason: "Meaning is preserved." }] };
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }), { status: 200 });
+      return modelResponse(JSON.stringify(content));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSemanticLite({ run: store.getRun(run.id)!, response: "Hello.", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSemanticLite({ run: store.getRun(run.id)!, response: "Hello.", operations: [], progress: undefined });
       expect(prompt).toContain('"evidenceRefs":[]');
       expect(audit).toMatchObject({ action: "complete_taskrun", gates: { contract: { passed: true }, completion: { passed: true } } });
     } finally { globalThis.fetch = original; store.close(); }
@@ -387,9 +388,11 @@ describe("TaskRunSupervisor LLM audit", () => {
     const supervisor = new TaskRunSupervisor(store, reviewer);
     const decision = await supervisor.reviewAttemptFailure(run, 7, "HTTP 429 rate limit exceeded");
     const cooldown = await supervisor.reviewAttemptFailure(run, 8, '{"type":"model_cooldown","reset_seconds":47}');
+    const quota = await supervisor.reviewAttemptFailure(run, 9, "429 insufficient_quota", { kind: "rate_limit", retryable: false });
     expect(calls).toBe(0);
     expect(decision).toMatchObject({ action: "start_continuation", reasonCode: "runtime_transient_failure", evaluator: "system", evaluatorModel: "deterministic-runtime-failure-v1" });
     expect(cooldown).toMatchObject({ action: "start_continuation", reasonCode: "runtime_transient_failure", evaluator: "system" });
+    expect(quota).toMatchObject({ action: "block_taskrun", evaluator: "system" });
     store.close();
   });
 
@@ -411,12 +414,12 @@ describe("TaskRunSupervisor LLM audit", () => {
     let prompt = "";
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
-      prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[0].content;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), { status: 200 });
+      prompt = requestText(init?.body);
+      return modelResponse(JSON.stringify(payload));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Everything passed.", operations: store.listOperations(run.id), progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Everything passed.", operations: store.listOperations(run.id), progress: undefined });
       expect(prompt).toContain("FAIL 1 test");
       expect(prompt).toContain('"trusted":true');
       expect(prompt).toContain(operation.id);
@@ -458,12 +461,12 @@ describe("TaskRunSupervisor LLM audit", () => {
     let prompt = "";
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
-      prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[0].content;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), { status: 200 });
+      prompt = requestText(init?.body);
+      return modelResponse(JSON.stringify(payload));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run: store.getRun(run.id)!, response: "Stage one is complete and verified.", operations: store.listOperations(run.id), progress: undefined,
         evidenceSources: [verificationSource],
       });
@@ -510,12 +513,12 @@ describe("TaskRunSupervisor LLM audit", () => {
     let prompt = "";
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
-      prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[0].content;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+      prompt = requestText(init?.body);
+      return modelResponse(JSON.stringify(verdict));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run: store.getRun(run.id)!, response: "The migration was repaired and the current verification passed.",
         operations: store.listOperations(run.id), progress: undefined, evidenceSources: [verificationSource],
       });
@@ -546,10 +549,10 @@ describe("TaskRunSupervisor LLM audit", () => {
       }],
     });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(verdict));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run: store.getRun(run.id)!, response: "The test failure still needs repair.", operations: store.listOperations(run.id), progress: undefined,
       });
       expect(audit).toMatchObject({ action: "start_continuation", gates: { progress: { passed: false }, completion: { passed: false } } });
@@ -574,10 +577,10 @@ describe("TaskRunSupervisor LLM audit", () => {
       }],
     });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(verdict));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run: store.getRun(run.id)!, response: "The earlier migration failed.", operations: store.listOperations(run.id), progress: undefined,
       });
       expect(audit).toMatchObject({ action: "start_continuation", gates: { completion: { passed: false } } });
@@ -608,10 +611,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const receipt = [{ criterionId: "ac-1", status: "covered", evidenceRefs: ["check:invented"], reason: "Claimed support." }];
     const payload = semanticVerdict({ criterionCoverage: receipt });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(payload));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined })).rejects.toThrow("unknown evidence reference");
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined })).rejects.toThrow("unknown evidence reference");
     } finally { globalThis.fetch = original; store.close(); }
   });
 
@@ -629,10 +632,10 @@ describe("TaskRunSupervisor LLM audit", () => {
       reason: "The immutable report contains the result.",
     }] });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(verdict));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const review = await new TaskRunSupervisor(store, new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }))
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const review = await new TaskRunSupervisor(store, new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }))
         .reviewSettled(store.getRun(run.id)!, 8, "The verified result is in the durable report.");
       expect(review.decision).toMatchObject({ action: "complete_taskrun", epistemicStatus: "model_assessed" });
       expect(store.getRun(run.id)?.supervision.latestGates.find((gate) => gate.gateType === "contract")?.criterionCoverage?.[0])
@@ -642,7 +645,7 @@ describe("TaskRunSupervisor LLM audit", () => {
 
   it("rejects excessive per-criterion and aggregate Evidence Quote payloads before persistence", async () => {
     const original = globalThis.fetch;
-    const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
+    const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
     const policy = { mode: "read_only_analysis", sideEffectRisk: "read_only", evidencePolicy: "operation_receipt", reviewPolicy: "full", policyVersion: "test", confidence: 1, reason: "inspection" } as const;
     const store = new Store(":memory:");
     try {
@@ -652,8 +655,8 @@ describe("TaskRunSupervisor LLM audit", () => {
       store.addArtifact(run.id, { id: "bounded", title: "Bounded", kind: "text", content: "proof", uri: "artifact://bounded" });
       const source = store.resolveEvidenceSources(run.id, ["artifact:bounded"])[0]!;
       const quote = { sourceRef: source.sourceRef, sourceRevision: source.sourceRevision, sourceHash: source.sourceHash, selector: { kind: "text_quote", exact: "proof" }, quote: "proof" };
-      globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: [source.sourceRef], evidenceQuotes: Array.from({ length: 17 }, () => quote), reason: "proof" }] })) } }] }), { status: 200 }));
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined, evidenceSources: [source] }))
+      globalThis.fetch = vi.fn(async () => modelResponse(JSON.stringify(semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: [source.sourceRef], evidenceQuotes: Array.from({ length: 17 }, () => quote), reason: "proof" }] }))));
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined, evidenceSources: [source] }))
         .rejects.toThrow("more than 16 evidence quotes");
 
       const aggregateRun = store.createRun(store.createSession().id, "aggregate evidence cap");
@@ -667,8 +670,8 @@ describe("TaskRunSupervisor LLM audit", () => {
         criterionId: `ac-${index + 1}`, status: "covered", evidenceRefs: [large.sourceRef], reason: "proof",
         evidenceQuotes: [{ sourceRef: large.sourceRef, sourceRevision: large.sourceRevision, sourceHash: large.sourceHash, selector: { kind: "text_quote", exact: chunk }, quote: chunk }],
       }));
-      globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(semanticVerdict({ criterionCoverage: coverage })) } }] }), { status: 200 }));
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(aggregateRun.id)!, response: "done", operations: [], progress: undefined, evidenceSources: [large] }))
+      globalThis.fetch = vi.fn(async () => modelResponse(JSON.stringify(semanticVerdict({ criterionCoverage: coverage }))));
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(aggregateRun.id)!, response: "done", operations: [], progress: undefined, evidenceSources: [large] }))
         .rejects.toThrow("131072-byte verdict limit");
     } finally {
       globalThis.fetch = original;
@@ -683,10 +686,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const operation = upsertTrustedCheck(store, run.id, { key: "verify", title: "Verify", command: "npm test", output: "all tests passed" });
     const verdict = semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: ["check:verify"], evidenceQuotes: [], reason: "The check passed." }] });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(verdict));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run: store.getRun(run.id)!, response: "Verified.", operations: store.listOperations(run.id), progress: undefined,
         evidenceSources: store.resolveEvidenceSources(run.id, [`operation:${operation.id}`]),
       })).rejects.toThrow("Core-verifiable evidence quote");
@@ -707,10 +710,10 @@ describe("TaskRunSupervisor LLM audit", () => {
       reason: "The check passed.",
     }] });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(verdict));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run: store.getRun(run.id)!, response: "Verified.", operations: store.listOperations(run.id), progress: undefined,
         evidenceSources: [operationSource!, artifactSource!],
       })).rejects.toThrow(`must quote the underlying Operation operation:${operation.id}`);
@@ -764,10 +767,10 @@ describe("TaskRunSupervisor LLM audit", () => {
       reason: "The linked receipt verifies the result.",
     }] });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verdict) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(verdict));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const review = await new TaskRunSupervisor(store, new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }))
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const review = await new TaskRunSupervisor(store, new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }))
         .reviewSettled(store.getRun(run.id)!, 9, "Verified by the linked early receipt.");
       expect(review.decision.action).toBe("complete_taskrun");
     } finally { globalThis.fetch = original; store.close(); }
@@ -782,10 +785,10 @@ describe("TaskRunSupervisor LLM audit", () => {
       }],
     });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(payload));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({
         run, response: "done", operations: [], progress: undefined,
       })).rejects.toThrow("invalid failure operation references");
     } finally { globalThis.fetch = original; store.close(); }
@@ -797,10 +800,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     store.db.prepare("UPDATE runs SET contract_json = ? WHERE id = ?").run(JSON.stringify({ sourceInput: run.goal, summary: run.goal, objectives: [], acceptanceCriteria: [criterion], scope: run.goal, nonGoals: [], sourceInboxIds: [], parentRunId: null, relation: "independent", intent: "discussion", decisionReason: "test", routerVersion: "test" }), run.id);
     const payload = semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: [], reason: "The response directly explains the result." }] });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(payload));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "explanation", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "explanation", operations: [], progress: undefined });
       expect(audit.action).toBe("complete_taskrun");
       expect(audit.gates.contract.criterionCoverage).toHaveLength(1);
       expect(audit.gates.completion.criterionCoverage).toBeUndefined();
@@ -814,10 +817,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     store.upsertPlanItem(run.id, { key: "inspect", title: "Inspect", status: "done", required: true, position: 1 });
     const compact = { delivery: { complete: false, relevant: true, contradictory: false, reason: "The candidate omits the root cause." }, criterionCoverage: [{ criterionId: "ac-1", status: "unsupported", evidenceRefs: [], reason: "No root cause is given." }], failures: [] };
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(compact) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(compact));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Partial answer", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Partial answer", operations: [], progress: undefined });
       expect(audit).toMatchObject({ action: "start_continuation", reasonCode: "authoritative_start_continuation", gates: { progress: { passed: true }, evidence: { passed: true }, contract: { passed: false }, completion: { passed: false }, continuation: { passed: true } } });
     } finally { globalThis.fetch = original; store.close(); }
   });
@@ -825,16 +828,18 @@ describe("TaskRunSupervisor LLM audit", () => {
   it("rejects a malformed Supervisor schema locally without another model call", async () => {
     const store = new Store(":memory:"); const run = store.createRun(store.createSession().id, "retry audit only");
     let requests = 0;
+    const onUsage = vi.fn();
     const original = globalThis.fetch;
     globalThis.fetch = async () => {
       requests += 1;
       const content = JSON.stringify({ action: "complete_taskrun" });
-      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
+      return modelResponse(content, { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 });
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined })).rejects.toThrow("no repair LLM was called");
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ onUsage, signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined })).rejects.toThrow("no repair LLM was called");
       expect(requests).toBe(1);
+      expect(onUsage).toHaveBeenCalledExactlyOnceWith(run.id, model.id, expect.objectContaining({ totalTokens: 10 }));
       expect(store.getRun(run.id)?.attempt).toBe(1);
       expect(store.getRun(run.id)?.continuations).toHaveLength(0);
     } finally { globalThis.fetch = original; store.close(); }
@@ -852,8 +857,8 @@ describe("TaskRunSupervisor LLM audit", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async () => { requests += 1; return new Response("upstream unavailable", { status: 503 }); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
       expect(audit).toMatchObject({ action: "block_taskrun", reasonCode: "supervisor_transport_unavailable", evaluator: "system", evaluatorModel: "deterministic-transport-recovery-v1", gates: { completion: { passed: false }, continuation: { passed: false } } });
       expect(requests).toBe(1);
     } finally { globalThis.fetch = original; store.close(); }
@@ -867,10 +872,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async () => { requests += 1; return new Response("unavailable", { status: 503 }); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
       const current = store.getRun(run.id)!;
       expect(current.completionGate.passed).toBe(true);
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: current, response: "A complete standalone delivery with root cause, implementation details, deployment evidence, and verification results.".repeat(3), operations: store.listOperations(run.id), progress: undefined });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: current, response: "A complete standalone delivery with root cause, implementation details, deployment evidence, and verification results.".repeat(3), operations: store.listOperations(run.id), progress: undefined });
       expect(audit).toMatchObject({ action: "block_taskrun", reasonCode: "supervisor_transport_unavailable", gates: { completion: { passed: false }, contract: { passed: false } } });
       expect(audit.gates.contract.criterionCoverage?.every((item) => item.status === "blocked")).toBe(true);
       expect(requests).toBe(1);
@@ -884,8 +889,8 @@ describe("TaskRunSupervisor LLM audit", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async () => new Response("unavailable", { status: 503 });
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "candidate", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "candidate", operations: [], progress: undefined });
       expect(audit).toMatchObject({ action: "block_taskrun", reasonCode: "supervisor_transport_unavailable", evaluator: "system", evaluatorModel: "deterministic-transport-recovery-v1", gates: { completion: { passed: false }, continuation: { passed: false } } });
     } finally { globalThis.fetch = original; store.close(); }
   });
@@ -895,8 +900,8 @@ describe("TaskRunSupervisor LLM audit", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async () => new Response("unavailable", { status: 503 });
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const supervisor = new TaskRunSupervisor(store, new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }));
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const supervisor = new TaskRunSupervisor(store, new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }));
       const review = await supervisor.reviewSettled(store.getRun(run.id)!, 2, "candidate");
       expect(review.decision).toMatchObject({ evaluator: "system", evaluatorModel: "deterministic-transport-recovery-v1", reasonCode: "supervisor_transport_unavailable", epistemicStatus: "degraded" });
       expect(store.listSupervisorDecisions(run.id).at(-1)?.epistemicStatus).toBe("degraded");
@@ -910,15 +915,15 @@ describe("TaskRunSupervisor LLM audit", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => { models.push(String(JSON.parse(String(init?.body)).model)); return new Response("unavailable", { status: 503 }); };
     try {
-      const light = { id: "gpt-5.6-luna", baseUrl: "https://audit.test/v1" } as never;
-      const main = { id: "gpt-5.6-sol", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model: light, fallbackModel: main, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
+      const light = testModel({ id: "gpt-5.6-luna", baseUrl: "https://audit.test/v1" });
+      const main = testModel({ id: "gpt-5.6-sol", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model: light, fallbackModel: main, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
       expect(audit.action).toBe("block_taskrun");
       expect(models).toEqual(["gpt-5.6-luna"]);
     } finally { globalThis.fetch = original; store.close(); }
   });
 
-  it("falls back once from the lightweight Supervisor model to a main model on a different upstream", async () => {
+  it.each(["HTTP 503", "incomplete stream"])("uses the independent Supervisor fallback once after %s", async (fault) => {
     const store = new Store(":memory:"); const run = store.createRun(store.createSession().id, "fallback audit");
     const models: string[] = [];
     const valid = semanticVerdict();
@@ -926,12 +931,15 @@ describe("TaskRunSupervisor LLM audit", () => {
     globalThis.fetch = async (_url, init) => {
       const modelId = String(JSON.parse(String(init?.body)).model);
       models.push(modelId);
-      return modelId === "gpt-5.6-luna" ? new Response("unavailable", { status: 503 }) : new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(valid) } }] }), { status: 200 });
+      if (modelId !== "gpt-5.6-luna") return modelResponse(JSON.stringify(valid));
+      if (fault === "HTTP 503") return new Response("unavailable", { status: 503 });
+      const interrupted = (await modelResponse(JSON.stringify(valid)).text()).split("data: [DONE]")[0];
+      return new Response(interrupted, { headers: { "content-type": "text/event-stream" } });
     };
     try {
-      const light = { id: "gpt-5.6-luna", baseUrl: "https://light-audit.test/v1" } as never;
-      const main = { id: "gpt-5.6-sol", baseUrl: "https://main-audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model: light, fallbackModel: main, credential: TEST_CREDENTIAL, timeoutMs: 1_000 }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
+      const light = testModel({ id: "gpt-5.6-luna", baseUrl: "https://light-audit.test/v1" });
+      const main = testModel({ id: "gpt-5.6-sol", baseUrl: "https://main-audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model: light, fallbackModel: main, credential: TEST_CREDENTIAL, timeoutMs: 1_000 }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
       expect(audit.action).toBe("complete_taskrun");
       expect(models).toEqual(["gpt-5.6-luna", "gpt-5.6-sol"]);
     } finally { globalThis.fetch = original; store.close(); }
@@ -943,7 +951,7 @@ describe("TaskRunSupervisor LLM audit", () => {
     let fetchSignalAborted = true;
     globalThis.fetch = async (_url, init) => {
       fetchSignalAborted = (init?.signal as AbortSignal | undefined)?.aborted ?? false;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(semanticVerdict()) } }] }), { status: 200 });
+      return modelResponse(JSON.stringify(semanticVerdict()));
     };
     try {
       const credential = {
@@ -953,8 +961,8 @@ describe("TaskRunSupervisor LLM audit", () => {
           resolve: async () => { await new Promise((resolve) => setTimeout(resolve, 25)); return "secret"; },
         },
       };
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 2_048 } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential, timeoutMs: 10 }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 2_048 });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential, timeoutMs: 10 }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
       expect(fetchSignalAborted).toBe(false);
       expect(audit.action).toBe("complete_taskrun");
     } finally { globalThis.fetch = original; store.close(); }
@@ -962,19 +970,19 @@ describe("TaskRunSupervisor LLM audit", () => {
 
   it("distinguishes Supervisor credential and response-header failures", async () => {
     const store = new Store(":memory:"); const run = store.createRun(store.createSession().id, "request stage failures");
-    const model = { id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 2_048 } as never;
+    const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 2_048 });
     const original = globalThis.fetch;
     try {
       const fetchProbe = vi.fn<typeof fetch>();
       globalThis.fetch = fetchProbe;
-      await expect(new OpenAiSupervisorReviewer({
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal,
         model,
         credential: {
           reference: credentialReference("FAILED_TEST_API_KEY"),
           resolver: { configured: async () => true, resolve: async () => { throw new Error("vault unavailable"); } },
         },
         timeoutMs: 10,
-      }).reviewAttemptFailure({ run, error: "failed" })).rejects.toThrow("credential resolution failed");
+      }).reviewAttemptFailure({ run, error: "failed" })).rejects.toThrow("vault unavailable");
       expect(fetchProbe).not.toHaveBeenCalled();
 
       globalThis.fetch = async (_url, init) => new Promise<Response>((_resolve, reject) => {
@@ -982,8 +990,8 @@ describe("TaskRunSupervisor LLM audit", () => {
         const fail = () => reject(signal.reason);
         if (signal.aborted) fail(); else signal.addEventListener("abort", fail, { once: true });
       });
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL, timeoutMs: 10 })
-        .reviewAttemptFailure({ run, error: "failed" })).rejects.toThrow("response headers timed out");
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL, timeoutMs: 10 })
+        .reviewAttemptFailure({ run, error: "failed" })).rejects.toThrow("Request timed out");
     } finally { globalThis.fetch = original; store.close(); }
   });
 
@@ -996,14 +1004,14 @@ describe("TaskRunSupervisor LLM audit", () => {
     const valid = semanticVerdict();
     let requestBody = "";
     const original = globalThis.fetch;
-    globalThis.fetch = async (_url, init) => { requestBody = String(init?.body); return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(valid) } }] }), { status: 200 }); };
+    globalThis.fetch = async (_url, init) => { requestBody = String(init?.body); return modelResponse(JSON.stringify(valid)); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 2_048 } as never;
-      await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "R".repeat(40_000), operations: store.listOperations(run.id), progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 2_048 });
+      await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "R".repeat(40_000), operations: store.listOperations(run.id), progress: undefined });
       expect(new TextEncoder().encode(requestBody).byteLength).toBeLessThan(30_000);
       const parsedRequest = JSON.parse(requestBody) as { max_completion_tokens?: number; messages: Array<{ content: string }> };
       expect(parsedRequest.max_completion_tokens).toBe(2_048);
-      const prompt = String(parsedRequest.messages[0].content);
+      const prompt = requestText(requestBody);
       expect(prompt).not.toContain("sourceInput");
       expect(prompt).not.toContain("decisionReason");
       expect(prompt).toContain('"key":"verify"');
@@ -1022,12 +1030,12 @@ describe("TaskRunSupervisor LLM audit", () => {
     let prompt = "";
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
-      prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[0].content;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: ["artifact:artifact-1"], reason: "The settled deliverables satisfy the terminal condition." }] })) } }] }), { status: 200 });
+      prompt = requestText(init?.body);
+      return modelResponse(JSON.stringify(semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: ["artifact:artifact-1"], reason: "The settled deliverables satisfy the terminal condition." }] })));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Research complete.", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Research complete.", operations: [], progress: undefined });
       expect(prompt).toContain("Acceptance criteria describe final settlement, not intermediate milestones");
       expect(prompt).toContain('"id":"artifact-1"');
       expect(prompt).toContain('"id":"artifact-20"');
@@ -1047,12 +1055,12 @@ describe("TaskRunSupervisor LLM audit", () => {
     let prompt = "";
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
-      prompt = (JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }).messages[0].content;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: ["artifact:raw_findings.csv"], reason: "The CSV structure and row count satisfy the criterion." }] })) } }] }), { status: 200 });
+      prompt = requestText(init?.body);
+      return modelResponse(JSON.stringify(semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: ["artifact:raw_findings.csv"], reason: "The CSV structure and row count satisfy the criterion." }] })));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Research complete.", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "Research complete.", operations: [], progress: undefined });
       expect(prompt).toContain('"dataRows":150');
       expect(prompt).toContain('"quoteBalanced":true');
       expect(prompt).toContain('"source_url","platform","date","author_context","raw_quote"');
@@ -1067,13 +1075,13 @@ describe("TaskRunSupervisor LLM audit", () => {
     const valid = semanticVerdict();
     let requestBody = "";
     const original = globalThis.fetch;
-    globalThis.fetch = async (_url, init) => { requestBody = String(init?.body); return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(valid) } }] }), { status: 200 }); };
+    globalThis.fetch = async (_url, init) => { requestBody = String(init?.body); return modelResponse(JSON.stringify(valid)); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 1_024 } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response, operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1", maxTokens: 1_024 });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response, operations: [], progress: undefined });
       expect(audit.action).toBe("complete_taskrun");
       expect(new TextEncoder().encode(requestBody).byteLength).toBeLessThan(25_000);
-      const prompt = (JSON.parse(requestBody) as { messages: Array<{ content: string }> }).messages[0].content;
+      const prompt = requestText(requestBody);
       expect(prompt).toContain("Opening context.");
       expect(prompt).toContain(ending);
       expect(prompt).toContain('"strategy":"head_tail"');
@@ -1089,11 +1097,11 @@ describe("TaskRunSupervisor LLM audit", () => {
     const invalid = semanticVerdict({ complete: false, reason: failure.reason, failures: [failure] });
     let requests = 0;
     const original = globalThis.fetch;
-    globalThis.fetch = async () => { requests += 1; return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(invalid) } }] }), { status: 200 }); };
+    globalThis.fetch = async () => { requests += 1; return modelResponse(JSON.stringify(invalid)); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
       const response = `${"long middle\n".repeat(1_000)}\nFINAL: complete and verified.`;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response, operations: [], progress: undefined });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response, operations: [], progress: undefined });
       expect(audit.action).toBe("complete_taskrun");
       expect(audit.reasonCode).toBe("projection_artifact_ignored");
       expect(requests).toBe(1);
@@ -1108,10 +1116,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const invalid = semanticVerdict({ complete: false, reason: failure.reason, failures: [failure] });
     let requests = 0;
     const original = globalThis.fetch;
-    globalThis.fetch = async () => { requests += 1; return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(invalid) } }] }), { status: 200 }); };
+    globalThis.fetch = async () => { requests += 1; return modelResponse(JSON.stringify(invalid)); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: `${"detail".repeat(2_000)}\nFINAL complete.`, operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: `${"detail".repeat(2_000)}\nFINAL complete.`, operations: [], progress: undefined });
       expect(audit).toMatchObject({ action: "complete_taskrun", reasonCode: "projection_artifact_ignored" });
       expect(requests).toBe(1);
       expect(store.getRun(run.id)?.continuations).toHaveLength(0);
@@ -1124,10 +1132,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const auditPayload = semanticVerdict({ complete: false, reason: failure.reason, failures: [failure] });
     let requests = 0;
     const original = globalThis.fetch;
-    globalThis.fetch = async () => { requests += 1; return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(auditPayload) } }] }), { status: 200 }); };
+    globalThis.fetch = async () => { requests += 1; return modelResponse(JSON.stringify(auditPayload)); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "unfinished ".repeat(1_000), modelOutputTruncated: true, operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "unfinished ".repeat(1_000), modelOutputTruncated: true, operations: [], progress: undefined });
       expect(audit.action).toBe("start_continuation");
       expect(requests).toBe(1);
     } finally { globalThis.fetch = original; store.close(); }
@@ -1139,9 +1147,9 @@ describe("TaskRunSupervisor LLM audit", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => { models.push(String(JSON.parse(String(init?.body)).model)); return new Response("body too large", { status: 413 }); };
     try {
-      const light = { id: "gpt-5.6-luna", baseUrl: "https://audit.test/v1" } as never;
-      const main = { id: "gpt-5.6-sol", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model: light, fallbackModel: main, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined })).rejects.toThrow("API 413");
+      const light = testModel({ id: "gpt-5.6-luna", baseUrl: "https://audit.test/v1" });
+      const main = testModel({ id: "gpt-5.6-sol", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model: light, fallbackModel: main, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined })).rejects.toThrow("413");
       expect(models).toEqual(["gpt-5.6-luna"]);
     } finally { globalThis.fetch = original; store.close(); }
   });
@@ -1152,10 +1160,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     store.db.prepare("UPDATE runs SET contract_json = ? WHERE id = ?").run(JSON.stringify({ sourceInput: run.goal, summary: run.goal, objectives: [], acceptanceCriteria: criteria, scope: run.goal, nonGoals: [], sourceInboxIds: [], parentRunId: null, relation: "independent", intent: "new_task", decisionReason: "test", routerVersion: "test" }), run.id);
     const valid = semanticVerdict({ criterionCoverage: [{ criterionId: "ac-2", status: "covered", evidenceRefs: [], reason: "Second is covered." }, { criterionId: "ac-1", status: "covered", evidenceRefs: [], reason: "First is covered." }] });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(valid) } }] }), { status: 200 });
+    globalThis.fetch = async () => modelResponse(JSON.stringify(valid));
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined });
       expect(audit.gates.contract.criterionCoverage?.map((item) => item.criterion)).toEqual(criteria);
       expect(audit.gates.contract.criterionCoverage?.map((item) => item.reason)).toEqual(["First is covered.", "Second is covered."]);
     } finally { globalThis.fetch = original; store.close(); }
@@ -1170,11 +1178,11 @@ describe("TaskRunSupervisor LLM audit", () => {
     globalThis.fetch = async () => {
       requests += 1;
       const content = semanticVerdict({ criterionCoverage: [{ criterionId: "ac-1", status: "covered", evidenceRefs: [], reason: "One." }] });
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }), { status: 200 });
+      return modelResponse(JSON.stringify(content));
     };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined })).rejects.toThrow("missing: ac-2");
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run: store.getRun(run.id)!, response: "done", operations: [], progress: undefined })).rejects.toThrow("missing: ac-2");
       expect(requests).toBe(1);
       expect(store.getRun(run.id)?.attempt).toBe(1);
       expect(store.getRun(run.id)?.continuations).toHaveLength(0);
@@ -1186,10 +1194,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const malformed = JSON.stringify(semanticVerdict()).replace(',"criterionCoverage"', '"criterionCoverage"');
     let requests = 0;
     const original = globalThis.fetch;
-    globalThis.fetch = async () => { requests += 1; return new Response(JSON.stringify({ choices: [{ message: { content: malformed } }] }), { status: 200 }); };
+    globalThis.fetch = async () => { requests += 1; return modelResponse(malformed); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      const audit = await new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      const audit = await new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined });
       expect(audit.action).toBe("complete_taskrun");
       expect(requests).toBe(1);
       expect(store.getRun(run.id)?.attempt).toBe(1);
@@ -1201,10 +1209,10 @@ describe("TaskRunSupervisor LLM audit", () => {
     const store = new Store(":memory:"); const run = store.createRun(store.createSession().id, "bounded malformed audit");
     let requests = 0;
     const original = globalThis.fetch;
-    globalThis.fetch = async () => { requests += 1; return new Response(JSON.stringify({ choices: [{ message: { content: '{"action":"complete_taskrun","rationale":"unterminated}' } }] }), { status: 200 }); };
+    globalThis.fetch = async () => { requests += 1; return modelResponse('{"action":"complete_taskrun","rationale":"unterminated}'); };
     try {
-      const model = { id: "audit-model", baseUrl: "https://audit.test/v1" } as never;
-      await expect(new OpenAiSupervisorReviewer({ model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined })).rejects.toThrow("no repair LLM was called");
+      const model = testModel({ id: "audit-model", baseUrl: "https://audit.test/v1" });
+      await expect(new OpenAiSupervisorReviewer({ signal: new AbortController().signal, model, credential: TEST_CREDENTIAL }).reviewSettled({ run, response: "done", operations: [], progress: undefined })).rejects.toThrow("no repair LLM was called");
       expect(requests).toBe(1);
       expect(store.getRun(run.id)?.attempt).toBe(1);
       expect(store.getRun(run.id)?.continuations).toHaveLength(0);

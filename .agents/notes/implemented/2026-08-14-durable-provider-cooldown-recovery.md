@@ -9,7 +9,7 @@ Providers can reject an otherwise valid model request with `model_cooldown` and 
 
 ## Decision
 
-`@tagent/runtime-pi` classifies `model_cooldown`, parses bounded reset durations from provider error text and HTTP `Retry-After`, and retains the existing same-Attempt retry and configured fallback order. A same-Attempt retry waits for the greater of the local exponential backoff and the provider window, and publishes that applied duration in `provider.retry.delayMs`. If the provider window does not fit the Attempt watchdog budget, Runtime does not send an early inline retry. When those bounded options are exhausted or cannot safely fit, Execution creates a provider-retry continuation whose absolute `notBefore` due time is part of the current SQLite schema.
+`@tagent/runtime-pi` applies Pi’s bounded same-Attempt retry and preserves configured fallback order. An explicit `model_cooldown` reset applies to that model. An HTTP `Retry-After` applies to every model on the endpoint, including summary calls. The final dispatch guard enforces the later applicable deadline after Pi’s backoff. A refused dispatch retains the original deadline. When the delay exceeds the Attempt budget, Supervisor uses the runtime’s typed failure and Execution persists the remaining delay in the continuation’s `notBefore` field.
 
 Continuation claim and restart recovery both require `not_before <= now`. The recovery timer considers queued due times as well as expired running leases. Provider-retry continuations are excluded from repeated completion-gate stagnation detection, while manual Resume cancels the queued retry through the existing supersession path.
 
@@ -23,7 +23,7 @@ Continuation claim and restart recovery both require `not_before <= now`. The re
 
 ## Verification
 
-`tests/provider-errors.test.ts` covers cooldown and reset parsing. `tests/pi-session.test.ts` covers provider retry/fallback behavior, budget clamping, transport metadata, and a real `Retry-After` rate-limit response whose second request cannot start early. `tests/runtime.test.ts` covers delayed continuation creation and provider-retry semantics. `tests/store.test.ts` covers fresh-schema creation, fail-closed schema re-entry, due-time claim, and restart persistence. `tests/supervisor.test.ts` covers local transient classification. The full `npm test` suite passes.
+`tests/provider-errors.test.ts` covers cooldown and reset parsing. `tests/pi-session.test.ts` covers model-only and endpoint-wide delays, budget limits, permanent quota failures, and a real `Retry-After` response whose second request cannot start early. The summary regression checks that a refused retry preserves its category and remaining deadline. `tests/runtime.test.ts` covers delayed continuation creation after a budget refusal. `tests/store.test.ts` covers due-time claim and restart persistence. `tests/supervisor.test.ts` covers local failure classification and independent review fallback after an incomplete stream.
 
 ## Consequences
 

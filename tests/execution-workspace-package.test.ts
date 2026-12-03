@@ -92,7 +92,7 @@ describe("Execution workspace package", () => {
     ];
     expect(implementationFiles).toEqual(expect.arrayContaining([
       "packages/execution/src/application/attempt-execution-failure.ts",
-      "packages/execution/src/application/context-token-estimate.ts",
+      "packages/execution/src/ports/runtime-history.ts",
       "packages/execution/src/application/post-attempt-finalizer.ts",
       "packages/execution/src/application/project-context-projection.ts",
       "packages/execution/src/application/runtime-factory-failure.ts",

@@ -253,6 +253,24 @@ describe("production release deployment", () => {
     expect(source.indexOf('find "$core_release" -type l')).toBeLessThan(source.indexOf('tar -C "$work" -czf'));
   });
 
+  it("clears retired workspace modules before compiling a release from a reused checkout", async () => {
+    const fixture = await deploymentFixture();
+    const workspace = path.join(fixture.root, "apps/core-service");
+    try {
+      await mkdir(path.join(workspace, "dist/composition"), { recursive: true });
+      await writeFile(path.join(workspace, "package.json"), "{}");
+      const stale = path.join(workspace, "dist/composition/retired.js");
+      await writeFile(stale, "old build output");
+      await executable(path.join(fixture.bin, "git"), `#!/bin/sh\necho ${commit}\n`);
+      await executable(path.join(fixture.bin, "npm"), '#!/bin/sh\ncase "$1" in --version) echo 12.0.1 ;; ci) exit 0 ;; *) exit 23 ;; esac\n');
+      const result = spawnSync("bash", [buildScript], { cwd: fixture.root, encoding: "utf8",
+        env: { ...process.env, RELEASE_COMMIT: commit, PATH: `${fixture.bin}:${process.env.PATH}` } });
+      expect(result.status, result.stderr).toBe(23);
+      await expect(stat(stale)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(path.join(workspace, "package.json"), "utf8")).toBe("{}");
+    } finally { await rm(fixture.root, { recursive: true, force: true }); }
+  });
+
   it("accepts a materialized release made only of regular files and directories", async () => {
     const fixture = await deploymentFixture();
     const directory = await releaseDirectory(fixture.root, commit);

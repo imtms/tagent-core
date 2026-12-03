@@ -67,7 +67,6 @@ export interface RuntimeToolResult<TDetails = unknown> {
   content: Array<RuntimeTextPart | RuntimeImagePart>;
   details: TDetails;
   usage?: RuntimeUsage;
-  addedToolNames?: string[];
   terminate?: boolean;
 }
 
@@ -113,6 +112,8 @@ export interface RuntimeEventSink {
   activity(): void;
   publish<TType extends import("../domain/task-run.js").RunEventType>(type: TType, data: import("../domain/task-run.js").RunEventMap[TType]): void;
   appendTranscript(message: RuntimeMessage): number | undefined;
+  /** Usage for requests excluded from the deliverable transcript (summaries/failures). */
+  recordUsage?(model: string, usage: RuntimeUsage): void;
   isRunning(): boolean;
   isWaitingForInput(): boolean;
   beforeToolCall(input: {
@@ -186,7 +187,6 @@ export interface AttemptRuntimeSpec {
   };
   initialMessages?: RuntimeMessage[];
   skills?: readonly RuntimeSkill[];
-  selectedSkillName?: string;
   providerTimeoutMs?: number;
   providerMaxRetries?: number;
   runTimeoutMs?: number;
@@ -195,7 +195,7 @@ export interface AttemptRuntimeSpec {
   historicalTaskRunReceiptChars?: number;
   /** Core-owned large context fixed and reused for every provider request in this Attempt. */
   attemptContext?: string;
-  /** Source for Core-owned compact checkpoints appended to Session only when their hash changes. */
+  /** Source for Core-owned bounded authority context projected ephemerally onto each assistant request. */
   liveContext?: () => string;
   requestEnvelopes?: import("./attempt-request-envelope-repository.js").AttemptRequestEnvelopeRepository;
   contextManifestId?: string;

@@ -13,6 +13,7 @@ import type {
   RuntimeCapabilityCatalog,
   RuntimeEventSink,
   RuntimeMessage,
+  RuntimeProviderFailure,
 } from "../ports/attempt-runtime.js";
 
 export interface RunEventPublisherPort {
@@ -38,14 +39,14 @@ export interface AttemptSettlementPort {
     runtime: AttemptRuntimePort,
     prompt: string,
     continuationId?: string,
-    onRuntimeSettled?: () => void,
+    onRuntimeSettled?: () => void | Promise<void>,
   ): Promise<boolean>;
   recoverInterruptedAttempt(token: AttemptExecutionToken, reason: string, supervisorDecisionId?: string): boolean;
 }
 
 export interface ContinuationControlPort {
   captureUserMessage(run: TaskRun, messageId: number, content: string, subjectId?: string): void;
-  queueContinuation(runId: RunId, providerFailure?: import("../ports/attempt-runtime.js").RuntimeProviderFailure): void;
+  queueContinuation(runId: RunId, providerFailure?: RuntimeProviderFailure): void;
   startQueuedContinuation(runId: RunId): void;
 }
 
@@ -57,6 +58,7 @@ export interface RecoveryControlPort {
 
 export interface RuntimeControlPort {
   abortRuntime(runtime: AttemptRuntimePort, runId?: RunId): Promise<void>;
+  disposeRuntime(runtime: AttemptRuntimePort, runId: RunId): Promise<boolean>;
 }
 
 export interface RuntimeHostFactoryPort {
@@ -76,6 +78,7 @@ export interface ControlCommandPort {
     requestId: string,
   ): Promise<{ status: string; item?: unknown }>;
   runtimeReady(runId: RunId, attempt: number): Promise<void>;
+  runtimeSettled(runId: RunId): Promise<void>;
 }
 
 export interface ExecutionMemoryAccess {
@@ -196,7 +199,7 @@ export interface SupervisorPort {
     response: string,
     options?: { modelOutputTruncated?: boolean },
   ): Promise<{ decision: TaskRun["supervision"]["latestDecision"] & {}; gates: GateEvaluation[] }>;
-  reviewAttemptFailure(run: TaskRun, checkpointSeq: number, error: string): Promise<NonNullable<TaskRun["supervision"]["latestDecision"]>>;
+  reviewAttemptFailure(run: TaskRun, checkpointSeq: number, error: string, providerFailure?: RuntimeProviderFailure): Promise<NonNullable<TaskRun["supervision"]["latestDecision"]>>;
   recordReviewFailure(run: TaskRun, checkpointSeq: number, error: string): NonNullable<TaskRun["supervision"]["latestDecision"]>;
   markExecuted(id: string, status: "executed" | "superseded" | "failed", error?: string): unknown;
   isReviewError(error: unknown): boolean;

@@ -127,6 +127,7 @@ export type TaskRunStateMutation =
 export interface FencedRuntimeMutationPort {
   appendEvent<TType extends import("../domain/task-run.js").RunEventType>(context: FencedRuntimeMutationContext, type: TType, data: import("../domain/task-run.js").RunEventMap[TType]): RunEvent<TType>;
   appendTranscript(context: FencedRuntimeMutationContext, message: RuntimeMessage): number;
+  recordModelUsage(context: FencedRuntimeMutationContext, model: string, usage: import("./task-run-repository.js").ModelUsage): void;
   setRunPhase(context: FencedRuntimeMutationContext, phase: RunPhase): boolean;
   advanceRunPhase(
     context: FencedRuntimeMutationContext,

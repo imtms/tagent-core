@@ -1,4 +1,4 @@
-import type { AttemptRuntimePort, AttemptExecutionToken, RuntimeMessage as AgentMessage } from "../ports/attempt-runtime.js";
+import type { AttemptRuntimePort, AttemptExecutionToken, RuntimeMessage } from "../ports/attempt-runtime.js";
 import type { AttemptRequestEnvelopeRepository } from "../ports/attempt-request-envelope-repository.js";
 import type { TaskRun } from "../domain/task-run.js";
 import type { ExecutionStateView } from "./execution-state.js";
@@ -32,7 +32,7 @@ export class AttemptExecutor {
       supervisor: SupervisorPort;
     },
   ) {}
-  public launch(run: TaskRun, prompt: string, initialMessages: AgentMessage[] = [], continuationId?: string, launchOptions?: { initialize?: boolean; inboxItemId?: string; retry?: boolean; attemptContext?: string; contextManifestId?: string }) {
+  public launch(run: TaskRun, prompt: string, initialMessages: RuntimeMessage[] = [], continuationId?: string, launchOptions?: { initialize?: boolean; inboxItemId?: string; retry?: boolean; attemptContext?: string; contextManifestId?: string }) {
     if (this.state.closing) return;
     const idleTimeoutMs = this.state.runtimeDefaults.runTimeoutMs ?? 120_000;
     const hardTimeoutMs = this.state.runtimeDefaults.runHardTimeoutMs ?? 86_400_000;
@@ -79,10 +79,11 @@ export class AttemptExecutor {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(checkIdle, idleTimeoutMs);
     };
-    const stopIdleWatchdog = () => {
+    const onRuntimeSettled = async () => {
       runtimeSettled = true;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = undefined;
+      await this.dependencies.controlInbox.runtimeSettled(run.id);
     };
 
     const attempt = this.state.persistence.attempts.getAttemptForRun(run.id, run.attempt);
@@ -167,7 +168,6 @@ export class AttemptExecutor {
         eventSink: runtimeHost.eventSink,
         initialMessages,
         skills: selectedSkills.length ? selectedSkills : undefined,
-        selectedSkillName: selectedSkills.length === 1 ? selectedSkills[0].name : undefined,
         model: executionProfile.model,
         fallbackModels: executionProfile.fallbackModels,
         reasoningEffort: executionProfile.reasoningEffort,
@@ -185,7 +185,7 @@ export class AttemptExecutor {
       });
     } catch (error) {
       settleRuntimeFactoryFailure({ state: this.state, run, token, continuationId, continuationOwner: this.state.continuationOwner, launchOptions, error,
-        settlement: this.dependencies.settlement, postAttempt: this.dependencies.postAttempt, eventHub: this.dependencies.eventHub });
+        postAttempt: this.dependencies.postAttempt, eventHub: this.dependencies.eventHub });
       let failureTask!: Promise<void>;
       failureTask = Promise.resolve(runtimeHost.dispose?.()).then(() => undefined, () => undefined).then(() => {
         finalizePostAttempt({ closing: this.state.closing, continuation: this.dependencies.continuation,
@@ -197,7 +197,6 @@ export class AttemptExecutor {
       return;
     }
     this.state.runtimes.set(run.id, runtime);
-    void this.dependencies.controlInbox.runtimeReady(run.id, run.attempt);
     executionLeaseTimer = setInterval(() => {
       try {
         this.state.persistence.attempts.renewExecutionLease({
@@ -247,13 +246,13 @@ export class AttemptExecutor {
           settleRuntimeInitializationFailure({
             closing: this.state.closing, run, token, launchOptions, error,
             persistence: this.state.persistence,
-            settlement: this.dependencies.settlement, postAttempt: this.dependencies.postAttempt,
+            postAttempt: this.dependencies.postAttempt,
             eventHub: this.dependencies.eventHub,
           });
           return false;
         }
       }
-      return this.dependencies.settlement.execute(run.id, token, runtime, prompt, continuationId, stopIdleWatchdog);
+      return this.dependencies.settlement.execute(run.id, token, runtime, prompt, continuationId, onRuntimeSettled);
     })().then((blocked) => {
       if (this.state.closing) return;
       if (continuationId) {
@@ -270,13 +269,11 @@ export class AttemptExecutor {
       if (leaseTimer) clearInterval(leaseTimer);
       if (executionLeaseTimer) clearInterval(executionLeaseTimer);
       if (this.state.persistence.taskRuns.getRun(run.id)?.status === "cancelled") this.dependencies.recovery.repairTranscript(run.id, "cancelled");
-      let runtimeDisposed = false;
-      try { await runtime.dispose(); runtimeDisposed = true; }
-      catch { /* Retain failed disposers so shutdown cannot claim quiescence. */ }
+      if (!await this.dependencies.runtimeRegistry.disposeRuntime(runtime, run.id)) return;
       try {
         await runtimeHost.dispose?.();
       } catch { /* Durable finalization must continue even if process cleanup reports an error. */ }
-      if (runtimeDisposed) this.state.runtimes.delete(run.id);
+      this.state.runtimes.delete(run.id);
       this.state.recalledMemory.delete(run.id);
       const timer = this.state.checkpointTimers.get(run.id);
       if (timer) clearTimeout(timer);
@@ -295,5 +292,6 @@ export class AttemptExecutor {
       if (this.state.executionTasks.get(run.id) === execution) this.state.executionTasks.delete(run.id);
     });
     this.state.executionTasks.set(run.id, execution);
+    void this.dependencies.controlInbox.runtimeReady(run.id, run.attempt);
   }
 }

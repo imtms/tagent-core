@@ -1,5 +1,6 @@
+import { estimateMessageTokens, estimateTextTokens, projectHistoricalToolContent } from "../ports/runtime-history.js";
 import { createHash } from "node:crypto";
-import type { RuntimeMessage as AgentMessage, RuntimeMessagePart } from "../ports/attempt-runtime.js";
+import type { RuntimeMessage, RuntimeMessagePart } from "../ports/attempt-runtime.js";
 import type { ContextManifestItem } from "../domain/task-run.js";
 
 export type ContextSource = "session" | "transcript";
@@ -13,8 +14,8 @@ export interface ContextAssemblerOptions {
 }
 
 export interface ContextAssembly {
-  messages: AgentMessage[];
-  droppedMessages: AgentMessage[];
+  messages: RuntimeMessage[];
+  droppedMessages: RuntimeMessage[];
   contextItems: ContextManifestItem[];
   systemContentHash: string;
   promptContentHash: string;
@@ -34,7 +35,7 @@ export interface ContextAssembly {
 }
 
 interface ContextEntry {
-  message: AgentMessage;
+  message: RuntimeMessage;
   sourceId: string;
 }
 
@@ -48,7 +49,7 @@ export class ContextAssembler {
 
   assemble(
     source: ContextSource,
-    messages: AgentMessage[],
+    messages: RuntimeMessage[],
     systemPrompt: string,
     prompt: string,
     sourceIds: string[] = [],
@@ -157,7 +158,7 @@ function projectTurnToBudget(turn: Turn, tokenBudget: number): Turn | undefined 
   return selected;
 }
 
-function projectMessageContent(message: AgentMessage, limit: number): AgentMessage {
+function projectMessageContent(message: RuntimeMessage, limit: number): RuntimeMessage {
   const bounded = (value: string) => value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 26))}[context content truncated]`;
   if (message.role === "user") {
     if (typeof message.content === "string") return { ...message, content: bounded(message.content) };
@@ -170,36 +171,15 @@ function projectMessageContent(message: AgentMessage, limit: number): AgentMessa
       if (part.type === "text") content.push({ ...part, text: bounded(part.text) });
       else content.push({ ...part, arguments: limit ? { contextProjection: true, originalChars: JSON.stringify(part.arguments).length } : {} });
     }
-    return { ...message, content } as AgentMessage;
+    return { ...message, content } as RuntimeMessage;
   }
   if (message.role === "toolResult") return { ...message, content: message.content.map((part) => part.type === "text" ? { ...part, text: bounded(part.text) } : part) };
   if (message.role === "custom" && typeof message.content !== "string") return { ...message, content: message.content.map((part) => part.type === "text" ? { ...part, text: bounded(part.text) } : part) };
-  if ("content" in message && typeof message.content === "string") return { ...message, content: bounded(message.content) } as AgentMessage;
+  if ("content" in message && typeof message.content === "string") return { ...message, content: bounded(message.content) } as RuntimeMessage;
   if (message.role === "branchSummary") return { ...message, summary: bounded(message.summary) };
   if (message.role === "compactionSummary") return { ...message, summary: bounded(message.summary) };
   if (message.role === "bashExecution") return { ...message, command: bounded(message.command), output: bounded(message.output) };
   return message;
-}
-
-export function estimateTextTokens(text: string) {
-  if (!text) return 0;
-  let nonAscii = 0;
-  for (const character of text) if (character.charCodeAt(0) > 127) nonAscii += 1;
-  return Math.max(1, Math.ceil(nonAscii * 1.5 + (text.length - nonAscii) * 0.25));
-}
-
-export function estimateMessageTokens(message: AgentMessage): number {
-  if (!("content" in message)) return 1;
-  if (typeof message.content === "string") return estimateTextTokens(message.content);
-  let total = 0;
-  for (const part of message.content) {
-    if (part.type === "text") total += estimateTextTokens(part.text);
-    else if (part.type === "image") total += 1_200;
-    else if (part.type === "toolCall") total += 50 + estimateTextTokens(JSON.stringify(part.arguments));
-    else if (part.type === "thinking") total += estimateTextTokens(part.thinking);
-    else total += 30 + estimateTextTokens(JSON.stringify(part));
-  }
-  return Math.max(1, total);
 }
 
 function identifyTurns(entries: ContextEntry[]): Turn[] {
@@ -215,67 +195,7 @@ function estimateTurnTokens(turn: Turn) {
   return turn.entries.reduce((sum, entry) => sum + estimateMessageTokens(entry.message), 0);
 }
 
-function projectHistoricalToolContent(message: AgentMessage, limit: number, taskRunReceiptLimit: number): AgentMessage {
-  if (!("content" in message) || typeof message.content === "string") return message;
-  let changed = false;
-  const content = message.content.flatMap((part) => {
-    if (part.type === "thinking") {
-      changed = true;
-      return [];
-    }
-    if (part.type === "toolCall") {
-      const argumentsJson = JSON.stringify(part.arguments);
-      const argumentLimit = part.name === "task_run" ? Math.min(limit, taskRunReceiptLimit) : limit;
-      if (argumentsJson.length <= argumentLimit) return part;
-      changed = true;
-      return { ...part, arguments: { historicalSummary: `${part.name} arguments omitted after ${argumentLimit} of ${argumentsJson.length} chars`, durableTranscript: true } };
-    }
-    if (message.role === "toolResult" && part.type === "text") {
-      if (message.toolName === "task_run") {
-        const projected = summarizeTaskRunReceipt(part.text, taskRunReceiptLimit);
-        if (projected !== part.text) changed = true;
-        return projected === part.text ? part : { ...part, text: projected };
-      }
-      if (part.text.length > limit) {
-        changed = true;
-        const marker = `\n[Historical tool result projected: ${part.text.length} chars; full result remains in durable transcript]\n`;
-        const head = Math.max(0, Math.floor((limit - marker.length) * .6));
-        const tail = Math.max(0, limit - marker.length - head);
-        return { ...part, text: `${part.text.slice(0, head)}${marker}${tail ? part.text.slice(-tail) : ""}` };
-      }
-    }
-    return part;
-  });
-  return changed ? { ...message, content } as AgentMessage : message;
-}
-
-function summarizeTaskRunReceipt(text: string, limit: number) {
-  try {
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || parsed.ok !== true || typeof parsed.action !== "string") {
-      return text.length <= limit ? text : `${text.slice(0, limit)}\n[Historical task_run output truncated: ${text.length} chars]`;
-    }
-    const counts = parsed.counts && typeof parsed.counts === "object" ? parsed.counts : undefined;
-    const gate = parsed.completionGate && typeof parsed.completionGate === "object"
-      ? parsed.completionGate as { passed?: unknown; failures?: unknown[] }
-      : undefined;
-    const summary = {
-      ok: true,
-      action: parsed.action,
-      status: parsed.status,
-      phase: parsed.phase,
-      counts,
-      completionGate: gate ? { passed: Boolean(gate.passed), failureCount: Array.isArray(gate.failures) ? gate.failures.length : 0 } : undefined,
-      historicalReceipt: true,
-    };
-    const serialized = JSON.stringify(summary);
-    return serialized.length <= limit ? serialized : `${serialized.slice(0, limit)}\n[Historical task_run receipt projected]`;
-  } catch {
-    return text.length <= limit ? text : `${text.slice(0, limit)}\n[Historical task_run output truncated: ${text.length} chars]`;
-  }
-}
-
-function synthesizedMessageIdentity(message: AgentMessage, index: number) {
+function synthesizedMessageIdentity(message: RuntimeMessage, index: number) {
   const timestamp = "timestamp" in message && typeof message.timestamp === "number" ? message.timestamp : 0;
   return `synthesized:${message.role}:${timestamp}:${index}`;
 }

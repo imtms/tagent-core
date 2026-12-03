@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
-import type { RuntimeMessage as AgentMessage, ToolAttemptStatus } from "@tagent/execution/ports";
+import type { RuntimeMessage, ToolAttemptStatus } from "@tagent/execution/ports";
 import {
   GENERATION_ACTIVATION_OPERATION,
   GENERATION_HANDOFF_MARKER,
@@ -1696,7 +1696,7 @@ ${source.content}`;
     transaction();
   }
 
-  appendTranscript(runId: RunId, attempt: number, message: AgentMessage) {
+  appendTranscript(runId: RunId, attempt: number, message: RuntimeMessage) {
     return this.transcriptRepository.appendTranscript(runId, attempt, message);
   }
 
@@ -1712,7 +1712,7 @@ ${source.content}`;
     return this.transcriptRepository.searchTranscriptTerms(runId, query, options);
   }
 
-  listTranscript(runId: RunId): AgentMessage[] {
+  listTranscript(runId: RunId): RuntimeMessage[] {
     return this.transcriptRepository.listTranscript(runId);
   }
 

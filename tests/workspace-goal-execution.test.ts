@@ -1,3 +1,4 @@
+import { modelResponse } from "./support/model-response.js";
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { CoreWorkspaceGoalApplication, createCoreApplication } from "@tagent/core-service/application";
@@ -83,13 +84,13 @@ describe("Workspace Goal Core execution", () => {
     let fetchSignalAborted = true;
     globalThis.fetch = async (_url, init) => {
       fetchSignalAborted = (init?.signal as AbortSignal | undefined)?.aborted ?? false;
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ summary: "Bounded", items: [
+      return modelResponse(JSON.stringify({ summary: "Bounded", items: [
         { id: "store", title: "Store", outcome: "State is stored", verification: "Check storage", criterionKeys: ["stored"] },
         { id: "verify", title: "Verify", outcome: "Behavior is verified", verification: "Check behavior", criterionKeys: ["verified"] },
-      ] }) } }] }), { status: 200 });
+      ] }));
     };
     try {
-      const generator = new OpenAiWorkspaceGoalRoadmapGenerator({
+      const generator = new OpenAiWorkspaceGoalRoadmapGenerator({ signal: new AbortController().signal,
         model: { id: "roadmap-model", provider: "test", api: "openai-completions", baseUrl: "https://roadmap.test/v1", contextWindow: 32_000, maxTokens: 2_048 },
         credential: {
           reference: credentialReference("SLOW_ROADMAP_API_KEY"),
@@ -111,7 +112,7 @@ describe("Workspace Goal Core execution", () => {
     try {
       const fetchProbe = vi.fn<typeof fetch>();
       globalThis.fetch = fetchProbe;
-      const failedCredential = new OpenAiWorkspaceGoalRoadmapGenerator({
+      const failedCredential = new OpenAiWorkspaceGoalRoadmapGenerator({ signal: new AbortController().signal,
         model,
         credential: {
           reference: credentialReference("FAILED_ROADMAP_API_KEY"),
@@ -119,7 +120,7 @@ describe("Workspace Goal Core execution", () => {
         },
         timeoutMs: 10,
       });
-      await expect(failedCredential.generate({ goalId: "goal-1", definition: definition() })).rejects.toThrow("credential resolution failed");
+      await expect(failedCredential.generate({ goalId: "goal-1", definition: definition() })).rejects.toThrow("vault unavailable");
       expect(fetchProbe).not.toHaveBeenCalled();
 
       globalThis.fetch = async (_url, init) => new Promise<Response>((_resolve, reject) => {
@@ -127,7 +128,7 @@ describe("Workspace Goal Core execution", () => {
         const fail = () => reject(signal.reason);
         if (signal.aborted) fail(); else signal.addEventListener("abort", fail, { once: true });
       });
-      const stalledHeaders = new OpenAiWorkspaceGoalRoadmapGenerator({
+      const stalledHeaders = new OpenAiWorkspaceGoalRoadmapGenerator({ signal: new AbortController().signal,
         model,
         credential: {
           reference: credentialReference("TEST_ROADMAP_API_KEY"),
@@ -135,7 +136,7 @@ describe("Workspace Goal Core execution", () => {
         },
         timeoutMs: 10,
       });
-      await expect(stalledHeaders.generate({ goalId: "goal-1", definition: definition() })).rejects.toThrow("response headers timed out");
+      await expect(stalledHeaders.generate({ goalId: "goal-1", definition: definition() })).rejects.toThrow("Request timed out");
     } finally { globalThis.fetch = original; }
   });
 

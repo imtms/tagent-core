@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import type { RuntimeMessage as AgentMessage } from "@tagent/execution/ports";
+import type { RuntimeMessage } from "@tagent/execution/ports";
 import { ContextAssembler, estimateTextTokens } from "@tagent/execution/composition";
 
-function assistant(text: string, content?: Extract<AgentMessage, { role: "assistant" }>["content"]): AgentMessage {
+function assistant(text: string, content?: Extract<RuntimeMessage, { role: "assistant" }>["content"]): RuntimeMessage {
   return {
     role: "assistant",
     content: content ?? [{ type: "text", text }],
@@ -45,7 +45,7 @@ describe("ContextAssembler", () => {
   });
 
   it("preserves stable durable source IDs through selection and omission", () => {
-    const messages: AgentMessage[] = [
+    const messages: RuntimeMessage[] = [
       { role: "user", content: "old", timestamp: 1 }, assistant("old answer"),
       { role: "user", content: "new", timestamp: 2 }, assistant("new answer"),
     ];
@@ -78,7 +78,7 @@ describe("ContextAssembler", () => {
   });
 
   it("enforces the maximum complete-turn limit", () => {
-    const messages: AgentMessage[] = [];
+    const messages: RuntimeMessage[] = [];
     for (let index = 0; index < 5; index += 1) messages.push({ role: "user", content: `u${index}`, timestamp: index }, assistant(`a${index}`));
     const result = new ContextAssembler({ contextWindow: 50_000, maxOutputTokens: 1_000, maxTurns: 3 })
       .assemble("session", messages, "system", "prompt");
@@ -94,7 +94,7 @@ describe("ContextAssembler", () => {
     const messages = [
       { role: "user", content: "do work", timestamp: 1 },
       assistant("final answer", [{ type: "thinking", thinking: "R".repeat(2_000) }, { type: "toolCall", id: "call-1", name: "write", arguments: { content: "X".repeat(5_000) } }, { type: "text", text: "final answer" }]),
-    ] as AgentMessage[];
+    ] as RuntimeMessage[];
     const result = new ContextAssembler({ contextWindow: 1_000, maxOutputTokens: 100, maxTurns: 1 }).assemble("transcript", messages, "system", "prompt");
     expect(result.messages).toHaveLength(2);
     expect(result.stats.keptTurns).toBe(1);
@@ -102,19 +102,19 @@ describe("ContextAssembler", () => {
     expect(JSON.stringify(result.messages)).toContain("contextProjection");
   });
   it("removes historical thinking while preserving the latest active turn", () => {
-    const messages: AgentMessage[] = [
+    const messages: RuntimeMessage[] = [
       { role: "user", content: "old", timestamp: 1 }, assistant("old answer", [{ type: "thinking", thinking: "private old reasoning" }, { type: "text", text: "old answer" }]),
       { role: "user", content: "latest", timestamp: 2 }, assistant("latest answer", [{ type: "thinking", thinking: "current reasoning" }, { type: "text", text: "latest answer" }]),
     ];
     const result = new ContextAssembler({ contextWindow: 50_000, maxOutputTokens: 1_000, maxTurns: 10 }).assemble("transcript", messages, "system", "prompt");
-    expect((result.messages[1] as Extract<AgentMessage, { role: "assistant" }>).content.some((part) => part.type === "thinking")).toBe(false);
-    expect((result.messages[3] as Extract<AgentMessage, { role: "assistant" }>).content.some((part) => part.type === "thinking")).toBe(true);
+    expect((result.messages[1] as Extract<RuntimeMessage, { role: "assistant" }>).content.some((part) => part.type === "thinking")).toBe(false);
+    expect((result.messages[3] as Extract<RuntimeMessage, { role: "assistant" }>).content.some((part) => part.type === "thinking")).toBe(true);
   });
 
 });
 
 describe("historical tool-result projection", () => {
-  const toolResult = (text: string, toolCallId = "call-1", timestamp = 2): AgentMessage => ({
+  const toolResult = (text: string, toolCallId = "call-1", timestamp = 2): RuntimeMessage => ({
     role: "toolResult",
     toolCallId,
     toolName: "read",
@@ -126,41 +126,58 @@ describe("historical tool-result projection", () => {
 
   it("truncates old tool results while preserving the latest turn", () => {
     const large = "X".repeat(20_000);
-    const messages: AgentMessage[] = [
+    const messages: RuntimeMessage[] = [
       { role: "user", content: "old", timestamp: 1 }, assistant("calling", [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }]), toolResult(large),
       { role: "user", content: "latest", timestamp: 3 }, assistant("calling latest", [{ type: "toolCall", id: "call-2", name: "read", arguments: {} }]), toolResult(large, "call-2", 4),
     ];
     const result = new ContextAssembler({ contextWindow: 100_000, maxOutputTokens: 1_000, maxTurns: 10, historicalToolResultChars: 1_000 }).assemble("transcript", messages, "system", "prompt");
-    const oldResult = result.messages[2] as Extract<AgentMessage, { role: "toolResult" }>;
-    const latestResult = result.messages[5] as Extract<AgentMessage, { role: "toolResult" }>;
+    const oldResult = result.messages[2] as Extract<RuntimeMessage, { role: "toolResult" }>;
+    const latestResult = result.messages[5] as Extract<RuntimeMessage, { role: "toolResult" }>;
     expect(oldResult.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Historical tool result projected") });
     expect((latestResult.content[0] as { type: "text"; text: string }).text).toHaveLength(20_000);
   });
   it("projects historical task_run receipts to compact state summaries", () => {
     const receipt = JSON.stringify({ ok: true, action: "check", runId: "run-1", status: "running", phase: "verify", completionGate: { passed: false, failures: [{ kind: "plan", key: "work", reason: "pending" }] }, counts: { plan: 4, checks: 7, artifacts: 2 }, padding: "X".repeat(5_000) });
-    const messages: AgentMessage[] = [
+    const messages: RuntimeMessage[] = [
       { role: "user", content: "old", timestamp: 1 },
       assistant("calling", [{ type: "toolCall", id: "call-1", name: "task_run", arguments: { action: "check", evidence: "X".repeat(5_000) } }]),
       { role: "toolResult", toolCallId: "call-1", toolName: "task_run", content: [{ type: "text", text: receipt }], details: {}, isError: false, timestamp: 2 },
       { role: "user", content: "latest", timestamp: 3 }, assistant("latest answer"),
     ];
     const result = new ContextAssembler({ contextWindow: 100_000, maxOutputTokens: 1_000, maxTurns: 10, historicalToolResultChars: 4_000, historicalTaskRunReceiptChars: 400 }).assemble("transcript", messages, "system", "prompt");
-    const oldAssistant = result.messages[1] as Extract<AgentMessage, { role: "assistant" }>;
-    const oldResult = result.messages[2] as Extract<AgentMessage, { role: "toolResult" }>;
+    const oldAssistant = result.messages[1] as Extract<RuntimeMessage, { role: "assistant" }>;
+    const oldResult = result.messages[2] as Extract<RuntimeMessage, { role: "toolResult" }>;
     expect(JSON.stringify(oldAssistant.content)).toContain("historicalSummary");
     expect((oldResult.content[0] as { type: "text"; text: string }).text).toContain('"historicalReceipt":true');
     expect((oldResult.content[0] as { type: "text"; text: string }).text.length).toBeLessThan(400);
     expect(result.stats.compressedTurns).toBe(1);
+    const restored = new ContextAssembler({ contextWindow: 100_000, maxOutputTokens: 1_000, maxTurns: 10 })
+      .assemble("transcript", result.messages, "system", "resume");
+    expect(restored.messages[2]).toEqual(oldResult);
   });
 
   it("drops older turns that exceed the effective context window", () => {
-    const messages: AgentMessage[] = [
+    const messages: RuntimeMessage[] = [
       { role: "user", content: "old ".repeat(500), timestamp: 1 }, assistant("old answer ".repeat(500)),
       { role: "user", content: "latest", timestamp: 2 }, assistant("latest answer"),
     ];
     const result = new ContextAssembler({ contextWindow: 500, maxOutputTokens: 100, maxTurns: 10 }).assemble("transcript", messages, "system", "continue");
     expect(result.messages[0]).toMatchObject({ role: "user", content: "latest" });
     expect(result.stats.droppedTurns).toBe(1);
+  });
+
+  it("keeps projection markers within small configured history limits", () => {
+    const assembler = new ContextAssembler({ contextWindow: 4_000, maxOutputTokens: 500, maxTurns: 4,
+      historicalToolResultChars: 24, historicalTaskRunReceiptChars: 24 });
+    const messages: RuntimeMessage[] = [
+      { role: "user", content: "old", timestamp: 1 }, toolResult("old file contents".repeat(100)),
+      { ...toolResult("invalid receipt ".repeat(100)) as Extract<RuntimeMessage, { role: "toolResult" }>, toolName: "task_run" },
+      { role: "user", content: "current", timestamp: 2 },
+    ];
+    const result = assembler.assemble("transcript", messages, "system", "resume");
+    for (const item of result.messages) {
+      if (item.role === "toolResult" && item.content[0].type === "text") expect(item.content[0].text.length).toBeLessThanOrEqual(24);
+    }
   });
 
 });

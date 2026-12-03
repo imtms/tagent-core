@@ -81,8 +81,7 @@ describe("Pi runtime adapter workspace package", () => {
     expect(Object.keys(runtime.exports).sort()).toEqual(expectedExports);
     expect(runtime.exports).not.toHaveProperty("./types");
     expect(runtime.dependencies).toEqual({
-      "@earendil-works/pi-agent-core": "0.83.0",
-      "@earendil-works/pi-ai": "0.83.0",
+      "@earendil-works/pi-ai": "1.7.0",
       "@tagent/execution": "0.8.33",
     });
     for (const target of Object.values(runtime.exports)) {
@@ -133,7 +132,6 @@ describe("Pi runtime adapter workspace package", () => {
     const packageRoot = path.join(repoRoot, "adapters/runtime-pi/src");
     const allowedExternal = (specifier: string) => specifier.startsWith("node:")
       || specifier === "@tagent/execution/ports"
-      || specifier === "@earendil-works/pi-agent-core"
       || specifier === "@earendil-works/pi-ai"
       || specifier.startsWith("@earendil-works/pi-ai/");
     const violations: string[] = [];
@@ -179,7 +177,7 @@ describe("Pi runtime adapter workspace package", () => {
       const root = await import("@tagent/runtime-pi");
       const factory = await import("@tagent/runtime-pi/factory");
       const errors = await import("@tagent/runtime-pi/provider-errors");
-      if (Object.keys(root).join(",") !== "PiRuntime,providerRetryDelayMs") process.exit(1);
+      if (Object.keys(root).join(",") !== "PiRuntime,completeText") process.exit(1);
       if (!factory.createInProcessRuntime || !factory.resolveRuntimeFactory) process.exit(1);
       if (!errors.classifyProviderFailure || !errors.isRetryableProviderFailure) process.exit(1);
     `;

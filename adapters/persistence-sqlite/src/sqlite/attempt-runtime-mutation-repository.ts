@@ -32,6 +32,9 @@ export class SqliteFencedRuntimeMutationRepository implements FencedRuntimeMutat
   appendTranscript: FencedRuntimeMutationPort["appendTranscript"] = (context, message) =>
     this.withFence(context, ({ runId, ordinal }) => this.store.appendTranscript(runId, ordinal, message));
 
+  recordModelUsage: FencedRuntimeMutationPort["recordModelUsage"] = (context, model, usage) =>
+    this.withFence(context, ({ runId }) => this.store.recordModelUsage(runId, "runtime", model, usage));
+
   setRunPhase: FencedRuntimeMutationPort["setRunPhase"] = (context, phase) =>
     this.withFence(context, ({ runId }) => this.store.setRunPhase(runId, phase));
 

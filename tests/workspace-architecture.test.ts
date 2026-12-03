@@ -474,7 +474,7 @@ describe("workspace architecture", () => {
     const concreteOwners = new Map<string, Set<string>>([
       ["fastify", new Set(["adapters/http-fastify"])],
       ["better-sqlite3", new Set(["adapters/persistence-sqlite"])],
-      ["@earendil-works/pi-agent-core", new Set(["adapters/runtime-pi"])],
+      ["@earendil-works/pi-agent-core", new Set<string>()],
       ["@earendil-works/pi-ai", new Set(["adapters/runtime-pi"])],
     ]);
     const violations: string[] = [];

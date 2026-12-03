@@ -41,6 +41,15 @@ function inputFields() {
 }
 
 describe("Fenced RuntimeMutationPort", () => {
+  it("fences usage from summary and rejected provider requests", () => {
+    const { store, adapter, run, context } = fixture();
+    const usage = { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 10 };
+    expect(() => adapter.runtimeMutations.recordModelUsage({ ...context, fence: context.fence + 1 }, "summary", usage)).toThrow();
+    expect(store.getRun(run.id)?.usage.totalTokens).toBe(0);
+    adapter.runtimeMutations.recordModelUsage(context, "summary", usage);
+    expect(store.getRun(run.id)?.usage.totalTokens).toBe(10);
+  });
+
   it("validates the complete Attempt, lease, and TaskRun projection before mutation", () => {
     const { store, adapter, run, attempt, context } = fixture();
     const append = (candidate: FencedRuntimeMutationContext = context) =>

@@ -56,8 +56,8 @@ const rejectedProbes: LintProbe[] = [
     source: 'import "better-sqlite3";\n',
   },
   {
-    name: "pi-agent-core is concrete to the runtime adapter",
-    filePath: "packages/execution/src/eslint-probe.ts",
+    name: "pi-agent-core is forbidden from every workspace including runtime-pi",
+    filePath: "adapters/runtime-pi/src/eslint-probe.ts",
     source: 'import "@earendil-works/pi-agent-core";\n',
   },
   {
@@ -98,9 +98,9 @@ const acceptedProbes: LintProbe[] = [
     ].join("\n"),
   },
   {
-    name: "Runtime adapter may import pi-agent-core and pi-ai",
+    name: "Runtime adapter may import pi-ai",
     filePath: "adapters/runtime-pi/src/eslint-probe.ts",
-    source: 'import "@earendil-works/pi-agent-core";\nimport "@earendil-works/pi-ai";\n',
+    source: 'import "@earendil-works/pi-ai";\n',
   },
   {
     name: "Web may import channel ABI and Core client",

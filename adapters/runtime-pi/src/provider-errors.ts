@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { isContextOverflow } from "@earendil-works/pi-ai";
+import { isContextOverflow, isRecoverableLength, isRetryableAssistantError } from "@earendil-works/pi-ai";
 
 export type ProviderFailureKind = "aborted" | "auth" | "invalid_request" | "context_overflow" | "model_cooldown" | "rate_limit" | "timeout" | "network" | "server" | "empty_response" | "unknown";
 
@@ -10,6 +10,7 @@ export interface ProviderFailure {
 
 const DEFAULT_MODEL_COOLDOWN_MS = 60_000;
 const MAX_PROVIDER_RETRY_AFTER_MS = 3_600_000;
+export const EMPTY_RESPONSE_ERROR = "Provider stream ended without a non-empty response";
 
 function boundedRetryAfterMs(milliseconds: number) {
   if (!Number.isFinite(milliseconds) || milliseconds <= 0) return undefined;
@@ -44,24 +45,16 @@ export function providerRetryAfterHeaderMs(headers: Headers, timestamp = Date.no
   return boundedRetryAfterMs(Number.isNaN(seconds) ? Date.parse(retryAfter) - timestamp : seconds * 1_000);
 }
 
-function isRecoverableLength(message: AssistantMessage, desiredMaxOutput: number | undefined) {
-  if (message.stopReason !== "length" || desiredMaxOutput === undefined) return false;
-  // usage.output already includes reasoning/thinking tokens. Compare with the
-  // caller's intended cap, never the smaller value a provider adapter may have
-  // clamped to the remaining context window.
-  if (desiredMaxOutput > 0 && message.usage.output >= desiredMaxOutput) return false;
-  return true;
-}
-
 export function describeProviderFailure(message: AssistantMessage, contextWindow?: number, desiredMaxOutput?: number): ProviderFailure | undefined {
   if (message.stopReason === "aborted") return { kind: "aborted" };
   if (isContextOverflow(message, contextWindow)) return { kind: "context_overflow" };
-  if (isRecoverableLength(message, desiredMaxOutput)) return { kind: "context_overflow" };
+  if (desiredMaxOutput !== undefined && isRecoverableLength(message, desiredMaxOutput)) return { kind: "context_overflow" };
   const meaningfulCompletion = message.content.some((part) => part.type === "toolCall"
     || part.type === "text" && Boolean(part.text.trim()));
   if (message.stopReason === "stop" && !meaningfulCompletion) return { kind: "empty_response" };
   if (message.stopReason !== "error") return undefined;
   const raw = message.errorMessage ?? "";
+  if (raw === EMPTY_RESPONSE_ERROR) return { kind: "empty_response" };
   const text = raw.toLowerCase();
   const retryAfterMs = providerRetryAfterMs(raw);
   if (/model[_ -]?cooldown|model is (?:currently )?(?:in|on) cooldown/.test(text)) {
@@ -80,6 +73,9 @@ export function classifyProviderFailure(message: AssistantMessage, contextWindow
   return describeProviderFailure(message, contextWindow, desiredMaxOutput)?.kind;
 }
 
-export function isRetryableProviderFailure(kind: ProviderFailureKind) {
-  return kind === "model_cooldown" || kind === "rate_limit" || kind === "timeout" || kind === "network" || kind === "server" || kind === "empty_response" || kind === "unknown";
+export function isRetryableProviderFailure(kind: ProviderFailureKind, response?: AssistantMessage) {
+  if (kind === "model_cooldown" || kind === "empty_response") return true;
+  if (kind === "context_overflow" || kind === "auth" || kind === "invalid_request" || kind === "aborted") return false;
+  if (response) return isRetryableAssistantError(response);
+  return kind === "rate_limit" || kind === "timeout" || kind === "network" || kind === "server";
 }

@@ -242,6 +242,9 @@ export function createRuntimeHost(options: RuntimeHostOptions): RuntimeHost {
     appendTranscript: (message: RuntimeMessage) => currentAttempt()
       ? persistence.runtimeMutations.appendTranscript(mutationContext, message)
       : undefined,
+    recordUsage: (model, usage) => {
+      if (currentAttempt()) persistence.runtimeMutations.recordModelUsage(mutationContext, model, { ...usage, cost: usage.cost.total });
+    },
     isRunning: () => Boolean(currentAttempt()),
     isWaitingForInput: () => Boolean(waitingRun()),
     beforeToolCall: ({ toolCallId, toolName, args }) => toolComposition.pipeline.beforeToolCall(toolCallId, toolName, args),

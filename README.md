@@ -4,7 +4,7 @@
 
 TAgent Core is a durable, self-hosted control plane for a single agent instance. It turns routed user intent into a persistent `TaskRun`, supervises bounded `Attempt`s, owns authoritative state, evidence, approvals, recovery, and optional Memory, and produces verifiable delivery results.
 
-The current 0.8 release is one monotonic-state Core system with independently negotiated Gateway capability profiles for Session Settings, Inbox, Context Manifest, Skills, and Memory. Profile mutations replay immutable stored responses before mutable validation or side effects, and snapshot lists use stable storage-backed pagination without a 500-member ceiling. Core retains managed Skills, governed Workspace Goals, trusted execution receipts, optional Memory, the contained `pi-agent-core` runtime, and receipt-backed self-restart/handoff. Core remains API-only and `TaskRun` remains the only execution runtime.
+The current 0.8 release is one monotonic-state Core system with independently negotiated Gateway capability profiles for Session Settings, Inbox, Context Manifest, Skills, and Memory. Profile mutations replay immutable stored responses before mutable validation or side effects, and snapshot lists use stable storage-backed pagination without a 500-member ceiling. Core retains managed Skills, governed Workspace Goals, trusted execution receipts, optional Memory, the contained `pi-ai` runtime kernel, and receipt-backed self-restart/handoff. Core remains API-only and `TaskRun` remains the only execution runtime.
 
 ## Supported boundary
 
@@ -113,7 +113,7 @@ Deterministic prerequisite failures and exact literal deliveries do not call the
 
 The Web Console provides one Skills center shared across Workspaces. Upload or drop a `SKILL.md`/ZIP once, edit it through immutable revisions, delete it from the catalog, and select any number of entries for each Workspace. Core freezes the latest revision of every reference into each newly admitted `TaskRun`; later edits, reference changes, or deletion never alter running work or its continuations.
 
-Execution uses the native Pi Skill path: `@tagent/runtime-pi` registers every frozen projection in `AgentHarness.resources.skills`; a one-Skill Workspace retains explicit `AgentHarness.skill()` invocation, while Pi selects among a multi-Skill set by its native matching behavior. Core does not flatten Skills into the system prompt, and a Skill cannot add tools or bypass approvals, receipts, path containment, or settlement policy. See [docs/SKILLS.md](docs/SKILLS.md).
+Execution passes frozen Skill projections to `@tagent/runtime-pi`: a one-Skill Workspace uses explicit `invokeSkill()` framing for deterministic selection, while multi-Skill Workspaces expose model-invocable Skill metadata (`name`, `description`, `location`) in `<available_skills>`. Core does not flatten Skill instructions into the system prompt, and a Skill cannot add tools or bypass approvals, receipts, path containment, or settlement policy. See [docs/SKILLS.md](docs/SKILLS.md).
 
 ## Optional Memory
 

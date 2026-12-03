@@ -2,7 +2,7 @@ import type { TaskRun } from "../domain/task-run.js";
 import type { AttemptExecutionToken } from "../ports/attempt-runtime.js";
 import type { ExecutionStateView } from "./execution-state.js";
 import { settleRuntimeInitializationFailure } from "./runtime-initialization-failure.js";
-import type { AttemptSettlementPort, PostAttemptPort, RunEventPublisherPort } from "./collaboration-ports.js";
+import type { PostAttemptPort, RunEventPublisherPort } from "./collaboration-ports.js";
 
 interface RuntimeFactoryFailureInput {
   state: ExecutionStateView<
@@ -15,7 +15,6 @@ interface RuntimeFactoryFailureInput {
   continuationOwner: string;
   launchOptions?: { initialize?: boolean; inboxItemId?: string; retry?: boolean };
   error: unknown;
-  settlement: AttemptSettlementPort;
   postAttempt: PostAttemptPort;
   eventHub: RunEventPublisherPort;
 }
@@ -33,7 +32,6 @@ export function settleRuntimeFactoryFailure(input: RuntimeFactoryFailureInput): 
       launchOptions: input.launchOptions,
       error: input.error,
       persistence: state.persistence,
-      settlement: input.settlement,
       postAttempt: input.postAttempt,
       eventHub: input.eventHub,
     });

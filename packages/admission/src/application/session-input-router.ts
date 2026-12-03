@@ -99,9 +99,11 @@ export interface SessionInputModelUsage {
   cacheRead: number;
   cacheWrite: number;
   totalTokens: number;
+  cost?: number;
 }
 
 export interface SessionInputModelResponse {
+  error?: string;
   value: unknown;
   usage: SessionInputModelUsage[];
 }
@@ -216,7 +218,9 @@ export class SessionInputRouter {
       projection = projected.projection;
       const result = await this.model.request({ prompt: projected.prompt });
       usage = result.usage;
-      const parsed = this.parse(result.value, activeRun, content);
+      if (result.error) throw new Error(result.error);
+      const value = typeof result.value === "string" ? JSON.parse(result.value) : result.value;
+      const parsed = this.parse(value, activeRun, content);
       return this.routed(parsed, usage, {
         decisionSource: "model", ...source, ...projection, modelAttempted: true, modelSucceeded: true,
       });

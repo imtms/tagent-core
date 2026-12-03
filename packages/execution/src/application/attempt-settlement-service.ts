@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AttemptExecutionToken, AttemptRuntimePort } from "../ports/attempt-runtime.js";
+import type { AttemptExecutionToken, AttemptRuntimePort, RuntimeProviderFailure } from "../ports/attempt-runtime.js";
 import type { RunId } from "../domain/task-run.js";
 import type { CandidateResult } from "../domain/index.js";
 import type { ExecutionStateView } from "./execution-state.js";
@@ -38,9 +38,10 @@ export class AttemptSettlementService {
       supervisor: SupervisorPort;
     },
   ) {}
-  public async execute(runId: RunId, token: AttemptExecutionToken, runtime: AttemptRuntimePort, prompt: string, continuationId?: string, onRuntimeSettled: () => void = () => {}) {
+  public async execute(runId: RunId, token: AttemptExecutionToken, runtime: AttemptRuntimePort, prompt: string, continuationId?: string, onRuntimeSettled: () => void | Promise<void> = () => {}) {
     let candidateResponse = "";
     let candidate: CandidateResult | undefined;
+    let providerFailure: RuntimeProviderFailure | undefined;
     try {
       try {
         const contract = this.state.persistence.taskRuns.getRun(runId)?.contract;
@@ -49,11 +50,11 @@ export class AttemptSettlementService {
       } finally {
         // The Run idle watchdog covers active Agent/runtime work only. Supervisor
         // review has its own bounded SSE idle timeout and must not be raced by it.
-        onRuntimeSettled();
+        await onRuntimeSettled();
       }
       const runtimeError = runtime.getError();
+      providerFailure = runtime.getProviderFailure?.();
       if (runtimeError) throw new Error(runtimeError);
-      const providerFailure = runtime.getProviderFailure?.();
       if (providerFailure) {
         throw new Error(`Runtime provider failure remained after bounded recovery: ${providerFailure.kind}`);
       }
@@ -64,26 +65,28 @@ export class AttemptSettlementService {
       const current = this.state.persistence.taskRuns.getRun(runId);
       if (!current || current.status === "waiting_input") return false;
       if (current.status !== "running") return false;
+      // Include a newer streaming boundary that has not reached the debounce
+      // timer yet, so an older completed event cannot authorize this candidate.
+      this.dependencies.eventHub.flushCheckpoint(runId);
       const messages = runtime.getMessages();
-      const checkpointResponse = this.state.persistence.checkpoints.getCheckpoint(runId)?.assistantPartial.trim() ?? "";
-      const assistantMessages = messages.filter((message) => message.role === "assistant" && "content" in message);
-      const finalAssistantMessage = assistantMessages.at(-1);
-      const finalAssistantResponse = finalAssistantMessage ? {
-        message: finalAssistantMessage,
-        response: (typeof finalAssistantMessage.content === "string"
-          ? finalAssistantMessage.content
-          : finalAssistantMessage.content.filter((part) => part.type === "text").map((part) => part.text).join("")).trim(),
-      } : undefined;
-      const response = checkpointResponse || finalAssistantResponse?.response || "";
-      if (!response) throw new Error("Runtime settled without a non-empty deliverable candidate after bounded provider recovery");
-      if (!checkpointResponse && finalAssistantResponse && "stopReason" in finalAssistantResponse.message
-        && !["stop", "length"].includes(finalAssistantResponse.message.stopReason)) {
-        throw new Error(`Runtime settled without a transport-complete deliverable candidate (stopReason=${finalAssistantResponse.message.stopReason})`);
+      const checkpoint = this.state.persistence.checkpoints.getCheckpoint(runId);
+      const boundary = checkpoint?.attempt === token.ordinal
+        ? this.state.persistence.events.listEvents(runId, checkpoint.lastEventSeq - 1, 1)[0] : undefined;
+      // A streamed checkpoint is progress, not a committed candidate. A runtime
+      // may compact its final message view, so retain the verified event fallback.
+      const completedResponse = boundary?.seq === checkpoint?.lastEventSeq
+        && boundary?.type === "message.completed" && boundary.data.willRetry === false && typeof boundary.data.content === "string"
+        ? boundary.data.content.trim() : "";
+      const last = messages.filter((message) => message.role !== "compactionSummary").at(-1);
+      if (last && (last.role !== "assistant" || last.content.some((part) => part.type === "toolCall")
+        || !["stop", "length"].includes(last.stopReason))) {
+        throw new Error(`Runtime settled without a transport-complete deliverable candidate (last=${last.role === "assistant" ? last.stopReason : last.role})`);
       }
+      const response = last?.content.filter((part) => part.type === "text").map((part) => part.text).join("").trim() || completedResponse;
+      if (!response) throw new Error("Runtime settled without a non-empty deliverable candidate after bounded provider recovery");
       candidateResponse = response;
       candidate = this.recordCandidate(token, response);
-      const finalAssistant = finalAssistantResponse?.message;
-      const modelOutputTruncated = finalAssistant && "stopReason" in finalAssistant && finalAssistant.stopReason === "length";
+      const modelOutputTruncated = last?.stopReason === "length";
       if (modelOutputTruncated) {
         throw new Error("Runtime settled with a token-truncated deliverable candidate (stopReason=length)");
       }
@@ -116,42 +119,32 @@ export class AttemptSettlementService {
       const checkpointSeq = this.state.persistence.checkpoints.getCheckpoint(runId)?.lastEventSeq ?? current.lastEventSeq;
       if (this.dependencies.supervisor.isReviewError(error)) {
         const decision = this.dependencies.supervisor.recordReviewFailure(current, checkpointSeq, message);
-        try {
-          return this.settleCandidate(
-            token,
-            candidate,
-            decision.id,
-            decision.action,
-            "blocked",
-            "Supervisor review failed after bounded internal retries. The candidate result was preserved and the Agent was not rerun.",
-          );
-        } catch (settlementError) {
-          if (isAuthoritativeSettlementRejection(settlementError)) {
-            this.recoverInterruptedAttempt(token, settlementError.message, settlementError.supervisorDecisionId);
-            return false;
-          }
-          throw settlementError;
-        }
+        return this.runAuthoritativeSettlement(token, () => this.settleCandidate(
+          token,
+          candidate,
+          decision.id,
+          decision.action,
+          "blocked",
+          "Supervisor review failed after bounded internal retries. The candidate result was preserved and the Agent was not rerun.",
+        )) ?? false;
       }
-      try {
-        candidate ??= this.recordCandidate(token, candidateResponse);
-      } catch (settlementError) {
-        if (isAuthoritativeSettlementRejection(settlementError)) {
-          this.recoverInterruptedAttempt(token, settlementError.message, settlementError.supervisorDecisionId);
-          return false;
-        }
-        throw settlementError;
+      const recorded = this.runAuthoritativeSettlement(token, () => candidate ?? this.recordCandidate(token, candidateResponse));
+      if (!recorded) return false;
+      candidate = recorded;
+      const decision = await this.dependencies.supervisor.reviewAttemptFailure(current, checkpointSeq, message, providerFailure);
+      return this.runAuthoritativeSettlement(token, () => this.settleCandidate(token, candidate, decision.id, decision.action, "blocked", message)) ?? false;
+    }
+  }
+
+  private runAuthoritativeSettlement<T>(token: AttemptExecutionToken, work: () => T): T | undefined {
+    try {
+      return work();
+    } catch (settlementError) {
+      if (isAuthoritativeSettlementRejection(settlementError)) {
+        this.recoverInterruptedAttempt(token, settlementError.message, settlementError.supervisorDecisionId);
+        return undefined;
       }
-      const decision = await this.dependencies.supervisor.reviewAttemptFailure(current, checkpointSeq, message);
-      try {
-        return this.settleCandidate(token, candidate, decision.id, decision.action, "blocked", message);
-      } catch (settlementError) {
-        if (isAuthoritativeSettlementRejection(settlementError)) {
-          this.recoverInterruptedAttempt(token, settlementError.message, settlementError.supervisorDecisionId);
-          return false;
-        }
-        throw settlementError;
-      }
+      throw settlementError;
     }
   }
 

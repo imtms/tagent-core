@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { RuntimeProviderFailure } from "@tagent/execution/ports";
 import type {
   CriterionCoverage,
   GateEvaluation,
@@ -258,8 +259,8 @@ export class TaskRunSupervisor {
     };
   }
 
-  async reviewAttemptFailure(run: GovernanceTaskRunView, checkpointSeq: number, error: string) {
-    const deterministic = this.classifyAttemptFailure(error);
+  async reviewAttemptFailure(run: GovernanceTaskRunView, checkpointSeq: number, error: string, providerFailure?: RuntimeProviderFailure) {
+    const deterministic = this.classifyAttemptFailure(error, providerFailure);
     if (deterministic) {
       const normalized = this.requireExternalFailureApproval(run, deterministic);
       return this.createDecision(run, checkpointSeq, "attempt_terminal", normalized.action,
@@ -290,7 +291,7 @@ export class TaskRunSupervisor {
     };
   }
 
-  private classifyAttemptFailure(error: string): { action: "pause_for_approval" | "block_taskrun" | "start_continuation"; reasonCode: string; rationale: string } | undefined {
+  private classifyAttemptFailure(error: string, providerFailure?: RuntimeProviderFailure): { action: "pause_for_approval" | "block_taskrun" | "start_continuation"; reasonCode: string; rationale: string } | undefined {
     const source = error.toLowerCase();
     if (/(?:non-empty|transport-complete|token-truncated) deliverable candidate|provider failure remained after bounded recovery/.test(source)) {
       return { action: "block_taskrun", reasonCode: "runtime_candidate_integrity_failed", rationale: `Runtime exhausted its bounded provider recovery without a valid deliverable candidate: ${error}` };
@@ -301,8 +302,11 @@ export class TaskRunSupervisor {
     if (/(?:\b401\b|\b403\b|unauthorized|forbidden|invalid api key|authentication|model is not allowed|missing (?:api key|configuration)|configuration error|unknown model)/i.test(source)) {
       return { action: "block_taskrun", reasonCode: "runtime_configuration_invalid", rationale: `Runtime authentication or configuration must be corrected externally: ${error}` };
     }
-    if (/(?:\b408\b|\b429\b|\b50[0234]\b|rate.?limit|too many requests|model[_ -]?cooldown|model is (?:currently )?(?:in|on) cooldown|timed?\s*out|timeout|econnreset|econnrefused|enotfound|socket hang up|network error|fetch failed|service unavailable|temporarily unavailable|context.?length)/i.test(source)) {
+    if (providerFailure?.retryable ?? /(?:\b408\b|\b429\b|\b50[0234]\b|rate.?limit|too many requests|model[_ -]?cooldown|model is (?:currently )?(?:in|on) cooldown|timed?\s*out|timeout|econnreset|econnrefused|enotfound|socket hang up|network error|fetch failed|service unavailable|temporarily unavailable|context.?length)/i.test(source)) {
       return { action: "start_continuation", reasonCode: "runtime_transient_failure", rationale: `Runtime reported a known transient provider or transport failure: ${error}` };
+    }
+    if (providerFailure && providerFailure.kind !== "unknown") {
+      return { action: "block_taskrun", reasonCode: "runtime_provider_rejected", rationale: `Runtime exhausted recovery for provider failure ${providerFailure.kind}: ${error}` };
     }
     return undefined;
   }

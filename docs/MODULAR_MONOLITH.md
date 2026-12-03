@@ -18,7 +18,7 @@ The system deploys as one Core product and one service. A small stable Host proc
 | Domain | `@tagent/memory` | recall, capture, lifecycle, Hot/Warm/Cold storage ports |
 | Adapter | `@tagent/http-fastify` | `/api/v1`, auth, CORS, media protocols |
 | Adapter | `@tagent/persistence-sqlite` | current schema, repositories, UOW, writer fence |
-| Adapter | `@tagent/runtime-pi` | `pi-agent-core.AgentHarness` session policy and `pi-ai` provider normalization |
+| Adapter | `@tagent/runtime-pi` | Minimal `pi-ai` Attempt runtime kernel and provider normalization |
 | Adapter | `@tagent/workspace-local` | Tool Providers, contained filesystem tools, managed subprocesses |
 | App | `@tagent/core-service` | stable Host plus Generation configuration, composition, startup, recovery, shutdown |
 | App | `@tagent/web-console` | independent browser operator interface |

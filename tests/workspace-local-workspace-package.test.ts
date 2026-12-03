@@ -184,7 +184,7 @@ describe("Local workspace adapter package", () => {
     expect(pathSource).toContain('operation === "list" ? 8 * 1024 * 1024 : 50 * 1024 * 1024');
   });
 
-  it("keeps production consumers on package ABIs and Pi concrete ownership in runtime-pi", () => {
+  it("keeps workspace tool consumers on package ABIs", () => {
     const productionFiles = [...sourceFiles("src"), ...sourceFiles("packages"), ...sourceFiles("adapters")];
     const forbiddenConsumers = productionFiles.filter((relativePath) =>
       moduleSpecifiers(relativePath).some((specifier) =>
@@ -194,9 +194,6 @@ describe("Local workspace adapter package", () => {
     expect(moduleSpecifiers("apps/core-service/src/composition/runtime-host-adapter.ts")).toContain("@tagent/workspace-local/tools");
     expect(moduleSpecifiers("apps/core-service/src/composition/runtime-host-adapter.ts")).toContain("@tagent/execution/ports");
     expect(moduleSpecifiers("apps/core-service/src/composition/artifact-content.ts")).toContain("@tagent/workspace-local/workspace-path");
-    const piAgentCoreImporters = productionFiles.filter((relativePath) =>
-      moduleSpecifiers(relativePath).includes("@earendil-works/pi-agent-core"));
-    expect(piAgentCoreImporters).toEqual(["adapters/runtime-pi/src/pi-runtime.ts"]);
   });
 
   it("preserves operation receipts, phases, stale checks, and durable tool result semantics", () => {

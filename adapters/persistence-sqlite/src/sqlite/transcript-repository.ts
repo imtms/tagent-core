@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { RunId, TaskRun } from "@tagent/execution/domain";
-import type { RuntimeMessage as AgentMessage } from "@tagent/execution/ports";
+import type { RuntimeMessage } from "@tagent/execution/ports";
 import type { TranscriptEntryQuery, TranscriptFilters, TranscriptSearchOptions } from "@tagent/execution/ports";
 
 const now = () => Date.now();
@@ -41,7 +41,7 @@ export class SqliteTranscriptRepository {
       .get(runId) as { count: number }).count;
   }
 
-  appendTranscript(runId: RunId, attempt: number, message: AgentMessage): number {
+  appendTranscript(runId: RunId, attempt: number, message: RuntimeMessage): number {
     return this.db.transaction(() => {
       const row = this.db.prepare("SELECT COALESCE(MAX(seq), 0) + 1 as seq FROM run_transcript WHERE run_id = ?")
         .get(runId) as { seq: number };
@@ -74,7 +74,7 @@ export class SqliteTranscriptRepository {
     else { sql = `SELECT * FROM (${select} ORDER BY t.seq DESC LIMIT ?) ORDER BY seq`; params.push(limit); }
     const rows = this.db.prepare(sql).all(...params);
     return (rows as Array<{ seq: number; attempt: number; role: string; messageJson: string; createdAt: number }>)
-      .map(({ messageJson, ...row }) => ({ ...row, message: JSON.parse(messageJson) as AgentMessage }));
+      .map(({ messageJson, ...row }) => ({ ...row, message: JSON.parse(messageJson) as RuntimeMessage }));
   }
 
   searchTranscriptLiteral(runId: RunId, query: string, options: TranscriptSearchOptions = {}) {
@@ -131,7 +131,7 @@ export class SqliteTranscriptRepository {
     return { matches, truncated: rows.length > limit };
   }
 
-  listTranscript(runId: RunId): AgentMessage[] {
+  listTranscript(runId: RunId): RuntimeMessage[] {
     return this.listTranscriptEntries(runId).map((entry) => entry.message);
   }
 
@@ -147,7 +147,7 @@ export class SqliteTranscriptRepository {
       }
       const repaired: Array<{ toolCallId: string; toolName: string }> = [];
       for (const [toolCallId, toolName] of pending) {
-        const message: AgentMessage = {
+        const message: RuntimeMessage = {
           role: "toolResult", toolCallId, toolName,
           content: [{ type: "text", text: `Tool result synthesized by TAgent Core because the ${reason} boundary interrupted this call.` }],
           details: { synthetic: true, reason }, isError: true,
@@ -165,9 +165,9 @@ export class SqliteTranscriptRepository {
     type TranscriptViewItem =
       | { seq: number; index?: number; attempt: number; kind: "user" | "assistant"; text: string; createdAt: number }
       | { seq: number; index: number; attempt: number; kind: "thinking"; text: string; redacted: boolean; createdAt: number }
-      | { seq: number; index: number; attempt: number; kind: "tool"; toolCallId: string; toolName: string; arguments: unknown; result: string; isError: boolean; error?: Extract<AgentMessage, { role: "toolResult" }>["error"]; status: "pending" | "completed" | "failed"; createdAt: number };
+      | { seq: number; index: number; attempt: number; kind: "tool"; toolCallId: string; toolName: string; arguments: unknown; result: string; isError: boolean; error?: Extract<RuntimeMessage, { role: "toolResult" }>["error"]; status: "pending" | "completed" | "failed"; createdAt: number };
     const toolResults = new Map<string, {
-      content: string; isError: boolean; error?: Extract<AgentMessage, { role: "toolResult" }>["error"];
+      content: string; isError: boolean; error?: Extract<RuntimeMessage, { role: "toolResult" }>["error"];
       toolName: string; seq: number; attempt: number; createdAt: number;
     }>();
     const entries = [...this.listTranscriptEntries(runId, options)];
@@ -197,10 +197,10 @@ export class SqliteTranscriptRepository {
       const existingSeq = new Set(entries.map((entry) => entry.seq));
       for (const { messageJson, ...row } of rows) {
         if (existingSeq.has(row.seq)) continue;
-        entries.push({ ...row, message: JSON.parse(messageJson) as AgentMessage });
+        entries.push({ ...row, message: JSON.parse(messageJson) as RuntimeMessage });
         supplementalEntrySeqs.add(row.seq);
         existingSeq.add(row.seq);
-        const message = JSON.parse(messageJson) as Extract<AgentMessage, { role: "assistant" }>;
+        const message = JSON.parse(messageJson) as Extract<RuntimeMessage, { role: "assistant" }>;
         for (const part of message.content) if (part.type === "toolCall") toolCallIds.add(part.id);
       }
       entries.sort((left, right) => left.seq - right.seq);

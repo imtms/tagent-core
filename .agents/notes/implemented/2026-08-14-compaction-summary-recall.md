@@ -13,6 +13,8 @@ TAgent exposes one `history_search` tool over the current TaskRun's durable tran
 
 `TranscriptRepository.searchTranscriptLiteral` is the storage-neutral seam. SQLite uses `instr(message_json, ?)` with a JSON-escaped literal, so `%` and `_` have no wildcard meaning and quotes match their durable encoding. Synchronous database work is bracketed by the caller-owned required `AbortSignal`. The workspace tool provider formats bounded results with their sequence, Attempt, role, timestamp, truncation status, and search boundary.
 
+`@tagent/runtime-pi` performs threshold, overflow, and manual compaction over active Attempt context using `pi-ai`. Core keeps append-only durable history and historical-output projection; compaction summaries cannot replace exact recall or current authority.
+
 The deterministic offline benchmark in `benchmarks/compaction-summary-loss.json` and `scripts/compaction-summary-loss-benchmark.mjs` is the decision gate. Its fixed RuntimeMessage-shaped corpus covers paths, identifiers, failure codes, decisions, unresolved work, facts in the middle of long tool results, preferences, persistence invariants, literal wildcard characters, and test evidence. It measures exact-fact recall and character cost without claiming to estimate a particular provider model.
 
 ## Alternatives considered
@@ -27,7 +29,7 @@ The deterministic offline benchmark in `benchmarks/compaction-summary-loss.json`
 
 ## Verification
 
-Run `npm run benchmark:compaction`. The version-one corpus contains 13 facts: summary exact-fact recall is `0.231`, durable literal-search recall is `1.000`, the full transcript costs 23,411 characters, and all bounded search results cost 5,247 characters (`0.224` of the full transcript). The report states its synthetic-corpus, exact-query, character-estimation, and sample-size limitations and emits `add_history_search_only` only when the checked thresholds pass.
+Run `npm run benchmark:compaction`. The version-one corpus contains 13 facts: summary exact-fact recall is `0.231`, durable literal-search recall is `1.000`, the full transcript costs 23,421 characters, and all bounded search results cost 5,248 characters (`0.224` of the full transcript). The report states its synthetic-corpus, exact-query, character-estimation, and sample-size limitations and emits `add_history_search_only` only when the checked thresholds pass.
 
 `tests/store.test.ts` pins literal `%` and `_`, JSON-escaped quotes, case sensitivity, newest-first order, exclusive sequence scope, truncation, and snippet bounds. `tests/tools.test.ts` pins the absence of model-supplied Run authority, current-message exclusion, fixed result bounds, durable tool-attempt settlement, and caller cancellation. Type checks cover the repository, composition, and tool capability seams.
 

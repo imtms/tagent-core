@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ContextManifestItem, ExecutionSessionRef, RunId, TaskRun, UserInputRequest } from "../domain/task-run.js";
-import type { RuntimeMessage as AgentMessage } from "../ports/attempt-runtime.js";
+import type { RuntimeMessage } from "../ports/attempt-runtime.js";
 import type { ContextSourcePort } from "../ports/context-source-port.js";
 import { ContextAssembler, type ContextAssembly } from "./context-assembler.js";
-import { estimateContextTokens } from "./context-token-estimate.js";
+import { estimateTextTokens } from "../ports/runtime-history.js";
 import { runtimeAttemptRunContext, taskPolicyResumeInstructions } from "./llm-payload.js";
 import { buildRuntimeAttemptContext, buildRuntimeLiveContext } from "./runtime-dynamic-context.js";
 import { loadProjectContext, projectContextItems } from "./project-context-projection.js";
@@ -132,7 +132,7 @@ export class RunContextService {
     const recent = this.state.persistence.sessions.listRecentMessages(sessionId, this.sessionHistoryMessageLimit()).filter((message) => message.role === "user" || message.role === "assistant");
     if (query !== undefined && excludeCurrentUserAfter !== undefined) { const index = recent.findIndex((message) => message.role === "user" && message.content === query && message.createdAt >= excludeCurrentUserAfter); if (index >= 0) recent.splice(index, 1); }
     return {
-      messages: recent.map((message): AgentMessage => message.role === "user" ? { role: "user", content: message.content, timestamp: message.createdAt } : { role: "assistant", content: [{ type: "text", text: message.content }], api: "openai-completions", provider: "tagent-core", model: "session-history", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: message.createdAt }),
+      messages: recent.map((message): RuntimeMessage => message.role === "user" ? { role: "user", content: message.content, timestamp: message.createdAt } : { role: "assistant", content: [{ type: "text", text: message.content }], api: "openai-completions", provider: "tagent-core", model: "session-history", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: message.createdAt }),
       sourceIds: recent.map((message) => `message:${message.id}`),
     };
   }
@@ -165,7 +165,7 @@ export class RunContextService {
     return { ...assembly, attemptContext, recalledMemory: enrichment.promptSection, memoryContextItems: enrichment.contextItems, contextEvidenceSources: enrichment.evidenceSources, projectContextItems: projectContextItems(projectContext), projectContextHash: projectContext.snapshotHash };
   }
 
-  public capturePrunedUserContext(run: TaskRun, messages: AgentMessage[]) {
+  public capturePrunedUserContext(run: TaskRun, messages: RuntimeMessage[]) {
     this.dependencies.contextEnrichment.capturePrunedUserContext(run, messages);
   }
 
@@ -189,9 +189,9 @@ export class RunContextService {
       const projectedContract = runtimeAttemptRunContext(run).contract;
       const items: ContextManifestItem[] = [
         { kind: "system_prompt", sourceId: `run:${runId}:attempt:${run.attempt}`, selected: true, reason: "required runtime instruction", estimatedTokens: stats.systemTokens, projectedContentHash: assembly.systemContentHash, sourceRevision: `attempt:${run.attempt}` },
-        ...(projectedContract ? [{ kind: "taskrun_contract" as const, sourceId: run.requestId, selected: true, reason: "active TaskRun execution contract", estimatedTokens: estimateContextTokens(JSON.stringify(projectedContract)), projectedContentHash: hashContextProjection(JSON.stringify(projectedContract)), sourceRevision: run.requestId }] : []),
-        ...(projectedContract?.workspaceGoal && run.contract?.workspaceGoal ? [{ kind: "workspace_goal" as const, sourceId: `${run.contract.workspaceGoal.goalId}:${run.contract.workspaceGoal.definitionRevisionId}`, selected: true, reason: "immutable Workspace Goal direction", estimatedTokens: estimateContextTokens(JSON.stringify(projectedContract.workspaceGoal)), projectedContentHash: hashContextProjection(JSON.stringify(projectedContract.workspaceGoal)), sourceRevision: run.contract.workspaceGoal.definitionRevisionId, metadata: { mode: run.contract.workspaceGoal.mode, roadmapRevisionId: run.contract.workspaceGoal.roadmapRevisionId } }] : []),
-        ...(run.contract?.skills ?? []).map((skill) => ({ kind: "skill" as const, sourceId: skill.revisionId, selected: true, reason: "Workspace-referenced immutable Skill revision", estimatedTokens: estimateContextTokens(skill.content), projectedContentHash: skill.sha256, sourceRevision: skill.revisionId, metadata: { name: skill.name, revision: skill.revision, sha256: skill.sha256, filePath: skill.filePath } })),
+        ...(projectedContract ? [{ kind: "taskrun_contract" as const, sourceId: run.requestId, selected: true, reason: "active TaskRun execution contract", estimatedTokens: estimateTextTokens(JSON.stringify(projectedContract)), projectedContentHash: hashContextProjection(JSON.stringify(projectedContract)), sourceRevision: run.requestId }] : []),
+        ...(projectedContract?.workspaceGoal && run.contract?.workspaceGoal ? [{ kind: "workspace_goal" as const, sourceId: `${run.contract.workspaceGoal.goalId}:${run.contract.workspaceGoal.definitionRevisionId}`, selected: true, reason: "immutable Workspace Goal direction", estimatedTokens: estimateTextTokens(JSON.stringify(projectedContract.workspaceGoal)), projectedContentHash: hashContextProjection(JSON.stringify(projectedContract.workspaceGoal)), sourceRevision: run.contract.workspaceGoal.definitionRevisionId, metadata: { mode: run.contract.workspaceGoal.mode, roadmapRevisionId: run.contract.workspaceGoal.roadmapRevisionId } }] : []),
+        ...(run.contract?.skills ?? []).map((skill) => ({ kind: "skill" as const, sourceId: skill.revisionId, selected: true, reason: "Workspace-referenced immutable Skill revision", estimatedTokens: estimateTextTokens(skill.content), projectedContentHash: skill.sha256, sourceRevision: skill.revisionId, metadata: { name: skill.name, revision: skill.revision, sha256: skill.sha256, filePath: skill.filePath } })),
         ...assembly.contextItems,
         ...(assembly.memoryContextItems ?? []),
         ...(assembly.projectContextItems ?? []),

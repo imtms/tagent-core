@@ -2,7 +2,6 @@ import type { TaskRun } from "../domain/task-run.js";
 import type { AttemptExecutionToken } from "../ports/attempt-runtime.js";
 import type { ExecutionPersistencePort } from "../ports/execution-persistence.js";
 import type {
-  AttemptSettlementPort,
   PostAttemptPort,
   RunEventPublisherPort,
 } from "./collaboration-ports.js";
@@ -18,7 +17,6 @@ interface RuntimeInitializationFailureInput {
   launchOptions?: { inboxItemId?: string; retry?: boolean };
   error: unknown;
   persistence: Pick<ExecutionPersistencePort, "taskRuns" | "taskRunTransitions">;
-  settlement: AttemptSettlementPort;
   postAttempt: PostAttemptPort;
   eventHub: RunEventPublisherPort;
 }

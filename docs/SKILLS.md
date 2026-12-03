@@ -1,17 +1,17 @@
 # Skills center
 
-TAgent Core owns one durable Skills center shared by every Workspace. Operators upload or edit a Skill once, then choose any number of catalog entries for each Workspace. `pi-agent-core` owns execution and receives only the immutable revisions frozen into a new `TaskRun`.
+TAgent Core owns one durable Skills center shared by every Workspace. Operators upload or edit a Skill once, then choose any number of catalog entries for each Workspace. `@tagent/runtime-pi` receives only the immutable revisions frozen into a new `TaskRun`.
 
 ```text
 Shared Skills center
   -> upload or edit creates an immutable revision
   -> Workspace references Skill identities
   -> TaskRun freezes the latest revision of every reference
-  -> Execution projects all frozen Skills to AgentHarness.resources.skills
-  -> Pi can select a matching Skill; one-Skill Workspaces keep explicit invocation
+  -> Execution passes frozen Skills to @tagent/runtime-pi
+  -> runtime exposes Skill metadata for matching; one-Skill Workspaces keep explicit invocation
 ```
 
-Core does not flatten Skill instructions into the system prompt. With one referenced Skill it invokes `AgentHarness.skill(name, prompt)` explicitly for deterministic selection. With multiple referenced Skills it supplies the frozen set to `AgentHarness.resources.skills`; Pi sees their names, descriptions and locations and applies the matching Skill. No modification to `pi-agent-core` is required.
+Core does not flatten Skill instructions into the system prompt. With one referenced Skill it invokes the Skill explicitly through `invokeSkill()` with `<skill>` framing for deterministic selection. With multiple referenced Skills it supplies the frozen set to `@tagent/runtime-pi`, which exposes model-invocable Skill names, descriptions, and locations in `<available_skills>`.
 
 ## Managing the shared catalog
 

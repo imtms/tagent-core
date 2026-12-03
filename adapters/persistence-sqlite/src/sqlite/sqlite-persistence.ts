@@ -178,6 +178,7 @@ export class SqlitePersistence {
     this.runtimeMutations = Object.freeze({
       appendEvent: ((context, type, data) => mutationUnitOfWork.run(() => sqliteRuntimeMutations.appendEvent(context, type, data))) as FencedRuntimeMutationPort["appendEvent"],
       appendTranscript: mutate(sqliteRuntimeMutations.appendTranscript.bind(sqliteRuntimeMutations)),
+      recordModelUsage: mutate(sqliteRuntimeMutations.recordModelUsage.bind(sqliteRuntimeMutations)),
       setRunPhase: mutate(sqliteRuntimeMutations.setRunPhase.bind(sqliteRuntimeMutations)),
       advanceRunPhase: mutate(sqliteRuntimeMutations.advanceRunPhase.bind(sqliteRuntimeMutations)),
       requestUserInput: mutate(sqliteRuntimeMutations.requestUserInput.bind(sqliteRuntimeMutations)),

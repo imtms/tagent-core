@@ -10,3 +10,4 @@ export {
   structuredToolErrorFromDetails,
   toStructuredToolError,
 } from "./ports/tool-error.js";
+export { estimateMessageTokens, estimateTextTokens, projectHistoricalToolContent } from "./ports/runtime-history.js";

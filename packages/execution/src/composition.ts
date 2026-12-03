@@ -3,12 +3,11 @@ export { AttemptSettlementService } from "./application/attempt-settlement-servi
 export type * from "./application/collaboration-ports.js";
 export {
   ContextAssembler,
-  estimateMessageTokens,
-  estimateTextTokens,
   type ContextAssemblerOptions,
   type ContextAssembly,
   type ContextSource,
 } from "./application/context-assembler.js";
+export { estimateMessageTokens, estimateTextTokens } from "./ports/runtime-history.js";
 export { ContinuationScheduler } from "./application/continuation-scheduler.js";
 export { ControlInboxDispatcher } from "./application/control-inbox-dispatcher.js";
 export { ExecutionCoordinator } from "./application/execution-coordinator.js";

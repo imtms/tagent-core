@@ -30,6 +30,12 @@ web_release="$work/tagent-web-console-$commit"
 # Build native dependencies where a compiler is available. The production host
 # never runs npm and only receives this already-built directory.
 npm ci --no-audit
+workspace_manifests=("$PWD"/{packages,adapters,apps}/*/package.json)
+# Incremental TypeScript builds leave outputs from deleted source files behind.
+for manifest in "${workspace_manifests[@]}"; do
+  output=${manifest%/package.json}/dist
+  if [[ -d "$output" ]]; then find "$output" -mindepth 1 -delete; fi
+done
 npm run lint
 npm run check
 npm test -- --run
@@ -40,7 +46,7 @@ npm run build
 install_root="$work/production-install"
 mkdir -p "$install_root"
 cp package.json package-lock.json "$install_root/"
-for workspace_manifest in "$PWD"/packages/*/package.json "$PWD"/adapters/*/package.json "$PWD"/apps/*/package.json; do
+for workspace_manifest in "${workspace_manifests[@]}"; do
   relative_manifest=${workspace_manifest#"$PWD/"}
   mkdir -p "$install_root/$(dirname "$relative_manifest")"
   cp "$workspace_manifest" "$install_root/$relative_manifest"

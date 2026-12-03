@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeMessage as AgentMessage } from "@tagent/execution/ports";
+import type { RuntimeMessage } from "@tagent/execution/ports";
 import type { AttemptRuntimePort } from "@tagent/execution/ports";
 import { finalizePostAttempt } from "../packages/execution/src/application/post-attempt-finalizer.js";
 import { settleRuntimeInitializationFailure } from "../packages/execution/src/application/runtime-initialization-failure.js";
@@ -17,7 +17,7 @@ afterEach(() => {
   stores.splice(0).forEach((store) => store.close());
 });
 
-function assistantMessage(text: string): AgentMessage {
+function assistantMessage(text: string): RuntimeMessage {
   return {
     role: "assistant",
     content: [{ type: "text", text }],
@@ -209,10 +209,6 @@ describe("TaskRun transition caller publishing", () => {
           transitionRuntime() { throw new Error("authoritative transition unavailable"); },
           transitionSystem: persistence.taskRunTransitions.transitionSystem,
         },
-      },
-      settlement: {
-        execute: async () => false,
-        recoverInterruptedAttempt: () => false,
       },
       postAttempt: { attemptLaunchFailed, attemptFinalized() {}, continuationStarted() {} },
       eventHub: {

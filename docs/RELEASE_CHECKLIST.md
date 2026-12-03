@@ -34,15 +34,15 @@ The audit scripts use the official npm registry as the primary source with the h
 - [ ] All commands exit 0.
 - [ ] No generated `*.tsbuildinfo`, database, WAL/SHM, secret, log, release archive, or local `runtime/activation.json` Host state is tracked.
 - [ ] Architecture tests confirm the 13-workspace DAG, package exports, API-only Core, and Web dependency boundary.
-- [ ] `pi-coding-agent` is absent from source, manifests, lockfile, release archive and `npm ls`; production `pi-agent-core`/`pi-ai` imports exist only in `adapters/runtime-pi`.
+- [ ] The release build starts with empty workspace output directories. Verify that production source, manifests, lockfile, release archive and installed dependencies exclude `pi-coding-agent` and `pi-agent-core`. Only `adapters/runtime-pi` imports `pi-ai` in production.
 - [ ] `.agents` decision records pass `npm run check:agents`, have one owner per non-trivial decision, and match the shipped paths and verification commands.
 - [ ] Maintained documentation passes `npm run check:docs`; every `docs/*.md` contract is indexed exactly once and all maintained local links resolve.
-- [ ] AgentHarness runtime contracts cover quiescent asynchronous teardown, required cancellation ownership, transcript-invisible retry/fallback, provider `Retry-After`, steering/follow-up during retry and compaction, abort queue audit, structured tool failures, current-turn context preservation, provider idle timeout, threshold compaction and context-overflow recovery.
+- [ ] `PiRuntime` contracts cover quiescent asynchronous teardown, required cancellation ownership, transcript-invisible retry/fallback, provider `Retry-After`, steering/follow-up during retry and compaction, abort queue audit, structured tool failures, current-turn context preservation, provider idle timeout, threshold compaction and context-overflow recovery.
 - [ ] Deferred controls retain their original steering/follow-up mode and FIFO order; Router, Supervisor, and Roadmap response-header timers start only after credential resolution and remain distinct from SSE body-idle timeouts.
 - [ ] Scripted wire-fault tests cover reset-before-headers, partial reset, missing `[DONE]`, malformed SSE, empty completion, rate-limit windows, request identity, and failed-partial isolation; fixed-seed state-machine properties remain reproducible.
 - [ ] `npm run benchmark:compaction` reports full exact-fact literal recall within its checked bounded-cost threshold; its synthetic-corpus limitations remain documented.
 - [ ] API tests confirm unversioned paths return 404.
-- [ ] Core-managed Skill tests prove shared catalog CRUD, immutable revisions, multi-Skill Workspace references, TaskRun snapshot isolation, native `resources.skills`/`AgentHarness.skill()` invocation, and upload rejection for traversal, symlink, malformed ZIP, size, and tampering cases.
+- [ ] Core-managed Skill tests prove shared catalog CRUD, immutable revisions, multi-Skill Workspace references, TaskRun snapshot isolation, runtime Skill catalogs and explicit invocation, and upload rejection for traversal, symlink, malformed ZIP, size, and tampering cases.
 - [ ] Workspace-local tests prove bounded process-tree cleanup, capture-file cleanup after Artifact failures, stage-aware Bash check invalidation, catastrophic-command flag variants, explicit Windows runtime rejection, and portable contained build-file operations.
 
 ## PostgreSQL Memory gate

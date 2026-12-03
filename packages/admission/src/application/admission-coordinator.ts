@@ -103,6 +103,7 @@ export class AdmissionCoordinator {
     }
     const activeRun = this.state.persistence.taskRuns.getActiveRun(sessionId);
     const routed = await this.dependencies.router.route(content, activeRun, this.sessionRouterContext(sessionId));
+    if (this.state.closing) throw new Error("Service is shutting down");
     const routedAnalysis = routed.analysis;
     const routerUsage = routed.usage;
     // Gate acceptance style is a user choice, not a semantic Router decision.

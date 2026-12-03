@@ -91,6 +91,8 @@ Acceptance criteria are terminal settlement conditions, not per-operation checkp
 | Known timeout, rate-limit, authentication or configuration runtime error | 0; classify locally |
 | Opaque terminal runtime error | at most 1 classification call |
 
+Supervisor requests share the Pi completion transport with Router and Roadmap generation. JSON validation, evidence checks and the independent fallback policy remain owned by Supervisor. Billed usage is recorded before parsing, including rejected JSON; service shutdown cancels and joins active review use cases.
+
 If the semantic review transport remains unavailable, Core blocks the TaskRun with preserved candidate/evidence state. It does not rerun completed Agent work merely to retry the reviewer.
 
 ### Review-only transport recovery

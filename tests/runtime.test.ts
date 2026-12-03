@@ -1,6 +1,7 @@
+import { testModel, modelResponse } from "./support/model-response.js";
 import { describe, expect, it, vi } from "vitest";
 import { mkdtempSync, symlinkSync, unlinkSync } from "node:fs";
-import type { RuntimeMessage as AgentMessage, RuntimeTool } from "@tagent/execution/ports";
+import type { RuntimeMessage, RuntimeTool } from "@tagent/execution/ports";
 import { createCoreApplication } from "@tagent/core-service/application";
 import { loadConfig } from "@tagent/core-service/config";
 import { Store } from "@tagent/persistence-sqlite/store";
@@ -17,7 +18,7 @@ import { corePersistence, transitionTaskRun } from "./support/test-persistence.j
 import { upsertTrustedCheck } from "./support/trusted-evidence.js";
 import { blockCandidateForUncertainty } from "./support/blocked-candidate.js";
 
-function assistantMessage(text: string, stopReason: "stop" | "length" = "stop"): AgentMessage {
+function assistantMessage(text: string, stopReason: "stop" | "length" = "stop"): RuntimeMessage {
   return { role: "assistant", content: [{ type: "text", text }], api: "openai-completions", provider: "test", model: "test", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason, timestamp: Date.now() };
 }
 
@@ -64,7 +65,7 @@ class CheckpointRuntime implements AgentRuntime {
   async steer() { return "accepted" as const; }
   abort() { this.resolvePrompt?.(); }
   async dispose() { await this.abort(); }
-  getMessages(): AgentMessage[] { return []; }
+  getMessages(): RuntimeMessage[] { return []; }
   getError() { return undefined; }
   emit<TType extends RunEventType>(type: TType, data: RunEventMap[TType]) {
     this.options.eventSink.publish(type, data);
@@ -74,7 +75,7 @@ class CheckpointRuntime implements AgentRuntime {
 class ControlledRuntime implements AgentRuntime {
   private resolvePrompt?: () => void;
   private rejectPrompt?: (error: Error) => void;
-  constructor(private readonly messages: AgentMessage[]) {}
+  constructor(private readonly messages: RuntimeMessage[]) {}
   prompt() { return new Promise<void>((resolve, reject) => { this.resolvePrompt = resolve; this.rejectPrompt = reject; }); }
   async steer() { return "accepted" as const; }
   abort() { this.resolvePrompt?.(); }
@@ -89,7 +90,7 @@ class FakeRuntime implements AgentRuntime {
   aborted = false;
   steered: string[] = [];
   prompts: string[] = [];
-  constructor(private readonly messages: AgentMessage[]) {}
+  constructor(private readonly messages: RuntimeMessage[]) {}
   async prompt(query: string) { this.prompts.push(query); }
   async steer(instruction: string) { this.steered.push(instruction); return "accepted" as const; }
   abort() { this.aborted = true; }
@@ -99,7 +100,7 @@ class FakeRuntime implements AgentRuntime {
 }
 
 class CooldownRuntime extends FakeRuntime {
-  override getError() { return '{"type":"model_cooldown","reset_seconds":60}'; }
+  override getError() { return "Provider cooldown exceeds the remaining Attempt budget"; }
   getProviderFailure() { return { kind: "model_cooldown", retryable: true, retryAfterMs: 60_000 }; }
 }
 
@@ -144,7 +145,7 @@ class BlockingSupervisorSteerRuntime extends BlockingControlRuntime {
 
 class CallbackRuntime implements AgentRuntime {
   prompts: string[] = [];
-  constructor(private readonly message: AgentMessage, private readonly onPrompt: (query: string) => void = () => {}) {}
+  constructor(private readonly message: RuntimeMessage, private readonly onPrompt: (query: string) => void = () => {}) {}
   async prompt(query: string) { this.prompts.push(query); this.onPrompt(query); }
   async steer() { return "accepted" as const; }
   abort() {}
@@ -166,7 +167,7 @@ class DeferredRuntime implements AgentRuntime {
   async steer() { return "accepted" as const; }
   abort() { this.aborted = true; this.rejectPrompt?.(new Error("aborted")); }
   async dispose() { await this.abort(); }
-  getMessages(): AgentMessage[] { return []; }
+  getMessages(): RuntimeMessage[] { return []; }
   getError() { return undefined; }
 }
 
@@ -425,11 +426,60 @@ describe("Core application runtime boundary", () => {
     });
     const registry = new RuntimeRegistry(state, { eventHub: new RunEventHub(state) });
     state.runtimes.set(run.id, new RejectingDisposeRuntime([]));
+    state.lastCheckpointTranscriptSeq.set(run.id, 17);
 
     await expect(registry.closeRuntimes()).rejects.toThrow("Runtime shutdown failed to reach quiescence");
 
     expect(state.runtimes.has(run.id)).toBe(true);
+    expect(state.lastCheckpointTranscriptSeq.get(run.id)).toBe(17);
     store.close();
+  });
+
+  it("retains Attempt ownership when ordinary runtime cleanup cannot prove quiescence", async () => {
+    const store = new Store(":memory:");
+    const base = corePersistence(store);
+    const releaseLease = vi.fn(base.attempts.releaseExecutionLease);
+    const persistence = { ...base, attempts: { ...base.attempts, releaseExecutionLease: releaseLease } };
+    const runtime = new RejectingDisposeRuntime([assistantMessage("completed response")]);
+    const dispose = vi.spyOn(runtime, "dispose");
+    const service = createCoreApplication({ persistence, workspace: "/tmp", runtimeFactory: () => runtime });
+    try {
+      await service.start(store.createSession().id, "complete then fail cleanup");
+      await vi.waitFor(() => expect(dispose).toHaveBeenCalled());
+      expect(releaseLease).not.toHaveBeenCalled();
+      await expect(service.closeRuntimes()).rejects.toThrow("Runtime shutdown failed to reach quiescence");
+    } finally { store.close(); }
+  });
+
+  it.each(["enqueueSessionInput", "start"] as const)("joins pending Router work from %s before shutdown releases its caller", async (method) => {
+    const store = new Store(":memory:");
+    const originalFetch = globalThis.fetch;
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    const credentialReady = new Promise<string>((resolve) => { release = () => resolve("key"); });
+    const request = vi.fn<typeof fetch>();
+    globalThis.fetch = request;
+    const service = createCoreApplication({
+      persistence: corePersistence(store), workspace: "/tmp", runtimeFactory: () => new DeferredRuntime(),
+      runtimeDefaults: { routerModel: testModel(), credential: {
+        reference: credentialReference("LATCHED_KEY"),
+        resolver: { configured: () => true, resolve: () => { entered(); return credentialReady; } },
+      } },
+    });
+    try {
+      const pending = service[method](store.createSession().id, "Analyze this integration end to end including the execution paths and verification evidence. ".repeat(5));
+      const rejected = pending.catch((error: unknown) => error);
+      await ready;
+      let closed = false;
+      const closing = service.closeRuntimes().then(() => { closed = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(closed).toBe(false);
+      release();
+      await closing;
+      expect(await rejected).toMatchObject({ message: "Service is shutting down" });
+      expect(request).not.toHaveBeenCalled();
+    } finally { release(); await service.closeRuntimes(); globalThis.fetch = originalFetch; store.close(); }
   });
 
   it("passes the configured Router output budget and preserves usage through an explicit Gate profile", async () => {
@@ -445,17 +495,14 @@ describe("Core application runtime boundary", () => {
         intent: "new_task", targetActiveRun: false, priority: 500, urgency: "normal", relation: "independent",
         acceptanceCriteria: ["The runtime is optimized and verified"], scope: "runtime", nonGoals: [], confidence: 1, reason: "Explicit request",
       };
-      return new Response(JSON.stringify({
-        choices: [{ message: { content: JSON.stringify(analysis) } }],
-        usage: { prompt_tokens: 17, completion_tokens: 5, total_tokens: 22 },
-      }), { headers: { "content-type": "application/json" } });
+      return modelResponse(JSON.stringify(analysis), { prompt_tokens: 17, completion_tokens: 5, total_tokens: 22 });
     });
     const service = createCoreApplication({
       persistence: corePersistence(store),
       workspace: "/tmp",
       runtimeFactory: () => new DeferredRuntime(),
       runtimeDefaults: {
-        routerModel: { id: "router-test", api: "openai-completions", baseUrl: "https://router.test/v1", maxTokens: 321 } as never,
+        routerModel: testModel({ id: "router-test", api: "openai-completions", baseUrl: "https://router.test/v1", maxTokens: 321 }),
         credential: { reference: credentialReference("TEST_API_KEY"), resolver: createEnvironmentCredentialResolver({ TEST_API_KEY: "test-key" }) },
       }
     });
@@ -501,17 +548,17 @@ describe("Core application runtime boundary", () => {
   it("holds low effective-confidence intake for clarification until an operator explicitly starts it", async () => {
     const store = new Store(":memory:"); const session = store.createSession();
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+    globalThis.fetch = vi.fn(async () => modelResponse(JSON.stringify({
       summary: "Investigate an ambiguous integration",
       objectives: [{ summary: "Investigate an ambiguous integration", timing: "current", kind: "investigate" }],
       intent: "new_task", targetActiveRun: false, priority: 500, urgency: "normal", relation: "independent",
       acceptanceCriteria: ["Report the integration findings"], scope: "integration", nonGoals: [], confidence: .95, reason: "The target is ambiguous.",
       executionPolicy: { mode: "read_only_analysis", sideEffectRisk: "read_only", evidencePolicy: "operation_receipt", reviewPolicy: "full", confidence: .5, reason: "The required access is unclear." },
-    }) } }] }), { headers: { "content-type": "application/json" } }));
+    })));
     const service = createCoreApplication({
       persistence: corePersistence(store), workspace: "/tmp", runtimeFactory: () => new DeferredRuntime(),
       runtimeDefaults: {
-        routerModel: { id: "router-test", api: "openai-completions", baseUrl: "https://router.test/v1", maxTokens: 512 } as never,
+        routerModel: testModel({ id: "router-test", api: "openai-completions", baseUrl: "https://router.test/v1", maxTokens: 512 }),
         credential: { reference: credentialReference("TEST_API_KEY"), resolver: createEnvironmentCredentialResolver({ TEST_API_KEY: "test-key" }) },
       },
     });
@@ -530,18 +577,18 @@ describe("Core application runtime boundary", () => {
     const store = new Store(":memory:"); const session = store.createSession();
     const runtime = new InboxRuntime();
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+    globalThis.fetch = vi.fn(async () => modelResponse(JSON.stringify({
       summary: "Possibly change the active investigation",
       objectives: [{ summary: "Possibly change the active investigation", timing: "current", kind: "investigate" }],
       intent: "steer_active", targetActiveRun: true, priority: 800, urgency: "normal", relation: "correction",
       acceptanceCriteria: ["The intended correction is applied"], scope: "active Run", nonGoals: [], confidence: .8,
       reason: "The referent of this correction remains ambiguous.",
       executionPolicy: { mode: "read_only_analysis", sideEffectRisk: "read_only", evidencePolicy: "operation_receipt", reviewPolicy: "full", confidence: .9, reason: "Inspection only." },
-    }) } }] }), { headers: { "content-type": "application/json" } }));
+    })));
     const service = createCoreApplication({
       persistence: corePersistence(store), workspace: "/tmp", runtimeFactory: () => runtime,
       runtimeDefaults: {
-        routerModel: { id: "router-test", api: "openai-completions", baseUrl: "https://router.test/v1", maxTokens: 512 } as never,
+        routerModel: testModel({ id: "router-test", api: "openai-completions", baseUrl: "https://router.test/v1", maxTokens: 512 }),
         credential: { reference: credentialReference("TEST_API_KEY"), resolver: createEnvironmentCredentialResolver({ TEST_API_KEY: "test-key" }) },
       },
     });
@@ -1560,7 +1607,7 @@ describe("Core application runtime boundary", () => {
     await service.closeRuntimes(); store.close();
   });
 
-  it("rejects an empty final assistant message instead of reusing an older runtime-history response", async () => {
+  it.each(["empty reply", "unanswered user", "tool call"] as const)("rejects intermediate text when the final turn ends with %s", async (ending) => {
     const store = new Store(":memory:");
     const session = store.createSession();
     const runtimeFactory: RuntimeFactory = () => ({
@@ -1568,7 +1615,14 @@ describe("Core application runtime boundary", () => {
       async steer() { return "accepted" as const; },
       abort() {},
       async dispose() {},
-      getMessages() { return [assistantMessage("obsolete intermediate response"), assistantMessage("")]; },
+      getMessages(): RuntimeMessage[] {
+        const previous = assistantMessage("obsolete intermediate response");
+        if (ending === "unanswered user") return [previous, { role: "user", content: "pending input", timestamp: 2 }];
+        if (ending === "tool call" && previous.role === "assistant") {
+          return [{ ...previous, content: [...previous.content, { type: "toolCall", name: "read", id: "read", arguments: {} }] }];
+        }
+        return [previous, assistantMessage("")];
+      },
       getError() { return undefined; },
     });
     const service = createCoreApplication({ persistence: corePersistence(store), workspace: "/tmp", runtimeFactory });
@@ -1587,6 +1641,34 @@ describe("Core application runtime boundary", () => {
     });
     expect(store.listMessages(session.id).some((message) => message.role === "assistant")).toBe(false);
     await service.closeRuntimes(); store.close();
+  });
+
+  it.each(["empty completion", "newer partial"])("does not promote an uncommitted streamed partial into a Gate-off candidate (%s)", async (boundary) => {
+    const store = new Store(":memory:");
+    const session = store.createSession();
+    const runtimeFactory: RuntimeFactory = (options) => ({
+      async prompt() {
+        if (boundary === "newer partial") {
+          options.eventSink.publish("message.started", { ordinal: 1 });
+          options.eventSink.publish("message.completed", { ordinal: 1, content: "older committed answer", willRetry: false });
+        }
+        options.eventSink.publish("message.started", { ordinal: 1 });
+        options.eventSink.publish("message.delta", { ordinal: 1, delta: "uncommitted provider partial" });
+        if (boundary === "empty completion") options.eventSink.publish("message.completed", { ordinal: 1, content: "", willRetry: false });
+      },
+      async steer() { return "settled" as const; },
+      abort() {},
+      async dispose() {},
+      getMessages() { return [assistantMessage("")]; },
+      getError() { return undefined; },
+    });
+    const service = createCoreApplication({ persistence: corePersistence(store), workspace: "/tmp", runtimeFactory });
+    try {
+      const admitted = await service.enqueueSessionInput(session.id, "give a final response", "uncommitted-partial", undefined, "off");
+      await vi.waitFor(() => expect(store.getRun(admitted.run!.id)?.status).toBe("blocked"));
+      expect(store.listMessages(session.id).some((message) => message.content === "uncommitted provider partial")).toBe(false);
+      expect(store.listMessages(session.id).some((message) => message.content === "older committed answer")).toBe(false);
+    } finally { await service.closeRuntimes(); store.close(); }
   });
 
   it("resets the durable partial when a new assistant message starts", async () => {
