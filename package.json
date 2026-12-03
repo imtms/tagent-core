@@ -1,6 +1,6 @@
 {
   "name": "tagent-core",
-  "version": "0.8.33",
+  "version": "0.8.34",
   "private": true,
   "workspaces": [
     "packages/*",
@@ -37,31 +37,29 @@
     "clean": "rm -rf dist && npm run clean -w @tagent/web-console && npm run clean -w @tagent/core-service && npm run clean -w @tagent/http-fastify && npm run clean -w @tagent/workspace-local && npm run clean -w @tagent/persistence-sqlite && npm run clean -w @tagent/memory && npm run clean -w @tagent/runtime-pi && npm run clean -w @tagent/admission && npm run clean -w @tagent/execution && npm run clean -w @tagent/governance && npm run clean -w @tagent/core-client && npm run clean -w @tagent/abi"
   },
   "dependencies": {
-    "@tagent/core-service": "0.8.33",
+    "@tagent/core-service": "0.8.34",
     "better-sqlite3": "12.4.1"
   },
   "overrides": {
     "@anthropic-ai/sdk@0.129.0": {
       "standardwebhooks": "1.3.0"
     },
-    "minimatch": "10.2.6",
-    "brace-expansion": "5.0.9",
     "undici": "8.9.0",
     "nanoid": "3.3.18"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.7.0",
     "@eslint/js": "^10.0.1",
-    "@tagent/abi": "0.8.33",
-    "@tagent/admission": "0.8.33",
-    "@tagent/core-client": "0.8.33",
-    "@tagent/execution": "0.8.33",
-    "@tagent/governance": "0.8.33",
-    "@tagent/http-fastify": "0.8.33",
-    "@tagent/memory": "0.8.33",
-    "@tagent/persistence-sqlite": "0.8.33",
-    "@tagent/runtime-pi": "0.8.33",
-    "@tagent/workspace-local": "0.8.33",
+    "@tagent/abi": "0.8.34",
+    "@tagent/admission": "0.8.34",
+    "@tagent/core-client": "0.8.34",
+    "@tagent/execution": "0.8.34",
+    "@tagent/governance": "0.8.34",
+    "@tagent/http-fastify": "0.8.34",
+    "@tagent/memory": "0.8.34",
+    "@tagent/persistence-sqlite": "0.8.34",
+    "@tagent/runtime-pi": "0.8.34",
+    "@tagent/workspace-local": "0.8.34",
     "@types/better-sqlite3": "7.6.13",
     "@types/node": "24.10.1",
     "concurrently": "^9.2.4",
@@ -76,7 +74,7 @@
     "typescript": "5.9.3",
     "typescript-eslint": "^8.65.0",
     "vite": "^7.3.6",
-    "vitest": "^3.2.7"
+    "vitest": "^4.1.12"
   },
   "allowScripts": {
     "better-sqlite3@12.4.1": true,

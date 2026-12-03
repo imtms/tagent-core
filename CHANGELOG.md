@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [0.8.34] - 2026-12-03
+
+### Runtime and recovery
+
+- Replaced the Attempt adapter's agent harness with a Core-owned turn loop on `@earendil-works/pi-ai@1.7.0`. Router, Supervisor and Roadmap requests share the same text-completion transport.
+- Kept partial or failed replies out of final delivery, counted usage across retries and preserved tool results through approval pauses. Runtime shutdown waits for active provider, credential and tool work.
+- Applied model cooldowns and endpoint-wide `Retry-After` deadlines at dispatch, retained long waits across Attempts and restored Supervisor fallback after interrupted streams.
+- Preserved historical tool receipts and restored messages during compaction. Updated the locked production dependencies and cleared retired compiled modules from release builds.
+- Updated the test runner to Vitest 4 and refreshed affected development dependencies to address security advisories.
+
+### Upgrade
+
+- Deploy the matching Core, Web Console and SDK artifacts. This patch retains the 0.8.33 Channel contracts, SQLite revision 3, Host protocol 2 and PostgreSQL Memory schema version 2.
+- Installations still on SQLite revision 1 or 2 require a stopped-writer backup and a full Host restart for the revision-3 upgrade. Keep that backup with the previous release for rollback.
+
 ## [0.8.33] - 2026-09-15
 
 ### Reliability and recovery

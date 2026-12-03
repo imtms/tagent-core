@@ -6,7 +6,7 @@ Do not prefill this checklist or infer a pass from a previous release. Record th
 
 ## Toolchain
 
-- [ ] Candidate version is identical in the root and all 13 workspace manifests.
+- [ ] Candidate version is identical in the root and every workspace manifest.
 - [ ] Every internal `@tagent/*` dependency pin and `package-lock.json` uses that version.
 - [ ] Node.js is exactly `24.18.1`.
 - [ ] npm major is 12 or newer.
@@ -33,7 +33,7 @@ The audit scripts use the official npm registry as the primary source with the h
 
 - [ ] All commands exit 0.
 - [ ] No generated `*.tsbuildinfo`, database, WAL/SHM, secret, log, release archive, or local `runtime/activation.json` Host state is tracked.
-- [ ] Architecture tests confirm the 13-workspace DAG, package exports, API-only Core, and Web dependency boundary.
+- [ ] Architecture tests confirm the workspace DAG, package exports, API-only Core, and Web dependency boundary.
 - [ ] The release build starts with empty workspace output directories. Verify that production source, manifests, lockfile, release archive and installed dependencies exclude `pi-coding-agent` and `pi-agent-core`. Only `adapters/runtime-pi` imports `pi-ai` in production.
 - [ ] `.agents` decision records pass `npm run check:agents`, have one owner per non-trivial decision, and match the shipped paths and verification commands.
 - [ ] Maintained documentation passes `npm run check:docs`; every `docs/*.md` contract is indexed exactly once and all maintained local links resolve.
@@ -55,7 +55,7 @@ TAGENT_TEST_POSTGRES_URL=postgresql://tagent_test:tagent_test@127.0.0.1:5432/tag
 ```
 
 - [ ] The persistent Memory profile passes.
-- [ ] An absent PostgreSQL `memory` schema initializes as `tagent-memory/0.8`, version `1`, reopens successfully, and an unmarked/different schema is rejected.
+- [ ] An absent PostgreSQL `memory` schema initializes as `tagent-memory/0.8` version `2` and reopens successfully. The exact version-1 schema migrates to version 2. Unmarked or incompatible schemas are rejected.
 - [ ] Memory-disabled startup does not connect to PostgreSQL/Cold storage or start Memory workers.
 - [ ] Reindex vector writes atomically require the current unexpired lease and fencing token; a reclaimed worker cannot overwrite the newer worker's generation.
 - [ ] Capture renewal, completion, and failure settlement reject expired leases using the PostgreSQL database clock; the in-memory contract matches.

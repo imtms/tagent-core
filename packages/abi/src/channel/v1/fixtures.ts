@@ -115,7 +115,7 @@ export const taskRunRetrySupervisorReviewResultFixture = {
 
 export const coreCapabilitiesFixture = {
   data: {
-    releaseVersion: "0.8.33", apiVersions: ["channel.v1", "operator.console.v1", "operator.read.v1"], eventSpecVersion: "1.0", persistenceSchemaVersion: 3,
+    releaseVersion: "0.8.34", apiVersions: ["channel.v1", "operator.console.v1", "operator.read.v1"], eventSpecVersion: "1.0", persistenceSchemaVersion: 3,
     commandTypes: taskRunCommandFixtures.map((command) => command.type),
     eventTypes: ["task_run.started", "task_run.completed", "diagnostic.internal"],
     interactions: { approvalResolution: true, userInputSubmission: true },
